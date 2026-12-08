@@ -8,6 +8,7 @@ without persisting anything.
 from __future__ import annotations
 
 import os
+from typing import Any
 
 from cryptography.fernet import Fernet
 from PySide6.QtCore import Qt
@@ -44,6 +45,27 @@ class ConnectionDialog(QDialog):
         ("direct", "Direct PG"),
         ("ssh_tunnel", "SSH Tunnel PG"),
     )
+    #: Snowflake authenticators offered by the dialog: (label, value for
+    #: ``options.authenticator``). MVP is browser SSO only (20261208_001); it is
+    #: a combo so password / key-pair can be added later without a redesign.
+    SNOWFLAKE_AUTHENTICATORS = (("External Browser Authenticator", "externalbrowser"),)
+    #: Snowflake text fields carried in ``options:`` — (widget attr, options key).
+    SNOWFLAKE_TEXT_FIELDS = (
+        ("sf_warehouse_edit", "warehouse"),
+        ("sf_schema_edit", "schema"),
+        ("sf_role_edit", "role"),
+    )
+    #: ``options`` keys meaningful for Snowflake only; dropped when a connection
+    #: is re-saved with another db type (other adapters pass ``options`` to the
+    #: driver as connect args).
+    SNOWFLAKE_OPTION_KEYS = (
+        "authenticator",
+        "warehouse",
+        "schema",
+        "role",
+        "account",
+        "client_store_temporary_credential",
+    )
 
     def __init__(
         self,
@@ -58,6 +80,7 @@ class ConnectionDialog(QDialog):
         self.crypto_env = crypto_env
         self.original_name = name  # when editing, used to overwrite the same file
         self._original_ssh_pass: str | None = None  # for preserving SSH pass on re-save
+        self._original_options: dict[str, Any] = {}  # for preserving options on re-save
 
         is_edit = name is not None
         self.setWindowTitle("Редактировать подключение" if is_edit else "Добавить подключение")
@@ -106,6 +129,30 @@ class ConnectionDialog(QDialog):
         password_layout.setContentsMargins(0, 0, 0, 0)
         password_layout.addWidget(self.password_edit)
         password_layout.addWidget(self.password_toggle)
+
+        # Snowflake parameters (20261208_001): stored under ``options:`` and read
+        # by the Snowflake adapter (build_connect_kwargs). Visible only when the
+        # db type is snowflake.
+        self.sf_warehouse_edit = QLineEdit()
+        self.sf_schema_edit = QLineEdit()
+        self.sf_role_edit = QLineEdit()
+        self.sf_authenticator = QComboBox()
+        for label, value in self.SNOWFLAKE_AUTHENTICATORS:
+            self.sf_authenticator.addItem(label, userData=value)
+        self.sf_hint = QLabel(
+            "Пароль не нужен: при подключении откроется браузер для входа в Snowflake, "
+            "а окно диалога будет ждать завершения входа."
+        )
+        self.sf_hint.setWordWrap(True)
+
+        self.sf_group = QWidget()
+        sf_form = QFormLayout(self.sf_group)
+        sf_form.setContentsMargins(0, 0, 0, 0)
+        sf_form.addRow("Warehouse:", self.sf_warehouse_edit)
+        sf_form.addRow("Schema:", self.sf_schema_edit)
+        sf_form.addRow("Role:", self.sf_role_edit)
+        sf_form.addRow("Authenticator:", self.sf_authenticator)
+        sf_form.addRow(self.sf_hint)
 
         # Fernet key selector: which env variable the (re)save encrypts with.
         # Editable — the name can be any env var, not only the auto-detected ones.
@@ -187,18 +234,24 @@ class ConnectionDialog(QDialog):
         form.addRow("База данных:", self.database_edit)
         form.addRow("Пользователь:", self.username_edit)
         form.addRow("Пароль:", password_row)
+        # The row label is kept as an attribute: QFormLayout keeps laying out the
+        # label of a hidden field, so it has to be hidden together with the block.
+        self.sf_group_label = QLabel("Snowflake:")
+        form.addRow(self.sf_group_label, self.sf_group)
         form.addRow("Ключ шифрования (env):", self.crypto_env_combo)
         form.addRow(self.allow_drop_schemas_check)
 
         form.addRow(QLabel())  # Spacer
         form.addRow("SSH туннель:", self.ssh_group)
 
-        # Initially hide SSH group
+        # Initially hide SSH group and the Snowflake block
         self.ssh_group.setVisible(False)
+        self.sf_group.setVisible(False)
+        self.sf_group_label.setVisible(False)
 
         # Test button next to the buttons row.
-        test_btn = QPushButton("Тест соединения")
-        test_btn.clicked.connect(self._on_test)
+        self.test_btn = QPushButton("Тест соединения")
+        self.test_btn.clicked.connect(self._on_test)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
@@ -208,7 +261,7 @@ class ConnectionDialog(QDialog):
         buttons.rejected.connect(self.reject)
 
         btn_row = QHBoxLayout()
-        btn_row.addWidget(test_btn)
+        btn_row.addWidget(self.test_btn)
         btn_row.addStretch()
         btn_row.addWidget(buttons)
         form.addRow(btn_row)
@@ -218,20 +271,29 @@ class ConnectionDialog(QDialog):
 
         A user-customized port (e.g. 5433) survives the switch; clicking
         through the stock defaults (5432 → 8123 → 443) follows the type.
-        Snowflake also gets a browser-auth hint on the password field
-        (externalbrowser needs no password — Phase 21).
+        Snowflake also shows its parameter block (warehouse / schema / role /
+        authenticator) and gets browser-auth hints on the password field and
+        the Test button (Phase 21, 20261208_001).
         """
         db_type = self.db_type_combo.currentText()
         if self.port_spin.value() in set(self._DEFAULT_PORTS.values()):
             self.port_spin.setValue(self._DEFAULT_PORTS.get(db_type, 5432))
-        if db_type == "snowflake":
+        is_snowflake = db_type == "snowflake"
+        self.sf_group.setVisible(is_snowflake)
+        self.sf_group_label.setVisible(is_snowflake)
+        if is_snowflake:
             self.password_edit.setToolTip(
                 "Snowflake: при authenticator: externalbrowser пароль не нужен —\n"
                 "вход через браузер (токен кэшируется в OS-хранилище).\n"
                 "Пароль — только для authenticator: snowflake."
             )
+            self.test_btn.setToolTip(
+                "Snowflake (External Browser Authenticator): откроется браузер для входа.\n"
+                "Диалог ждёт завершения входа."
+            )
         else:
             self.password_edit.setToolTip("")
+            self.test_btn.setToolTip("")
 
     def _on_connection_type_changed(self) -> None:
         """Show/hide SSH tunnel fields based on connection type."""
@@ -346,6 +408,11 @@ class ConnectionDialog(QDialog):
         self.password_edit.setText(cfg.password)
         self.allow_drop_schemas_check.setChecked(cfg.allow_drop_schemas)
 
+        # Options the dialog does not edit are carried over on re-save instead
+        # of being dropped (20261208_001).
+        self._original_options = dict(cfg.options)
+        self._load_snowflake_fields(self._original_options)
+
         # Prefill the key var the file was actually encrypted with — so a
         # re-save does not silently switch the connection to another key.
         stored_env = self.store.crypto_env_for(name)
@@ -408,10 +475,45 @@ class ConnectionDialog(QDialog):
             database=self.database_edit.text().strip(),
             username=self.username_edit.text().strip(),
             password=self.password_edit.text(),
+            options=self._build_options(),
             connection_type=conn_type,
             ssh_tunnel=ssh_tunnel,
             allow_drop_schemas=self.allow_drop_schemas_check.isChecked(),
         )
+
+    def _load_snowflake_fields(self, options: dict[str, Any]) -> None:
+        """Prefill the Snowflake block from the ``options`` of a stored connection."""
+        for attr, key in self.SNOWFLAKE_TEXT_FIELDS:
+            getattr(self, attr).setText(str(options.get(key) or ""))
+        authenticator = str(options.get("authenticator") or "").lower()
+        idx = self.sf_authenticator.findData(authenticator)
+        # An authenticator the dialog does not offer falls back to the default.
+        self.sf_authenticator.setCurrentIndex(idx if idx >= 0 else 0)
+
+    def _build_options(self) -> dict[str, Any]:
+        """Build the ``options`` of the config being saved.
+
+        Starts from the options of the loaded connection, so keys the dialog
+        does not edit (``account``, ``sslmode``, ...) survive a re-save. For
+        snowflake the block's fields are laid over them (empty fields are
+        removed, the authenticator is always written); for any other db type
+        the Snowflake-only keys are dropped.
+        """
+        options = dict(self._original_options)
+        if self.db_type_combo.currentText() == "snowflake":
+            for attr, key in self.SNOWFLAKE_TEXT_FIELDS:
+                value = getattr(self, attr).text().strip()
+                if value:
+                    options[key] = value
+                else:
+                    options.pop(key, None)
+            authenticator = self.sf_authenticator.currentData()
+            if authenticator:
+                options["authenticator"] = authenticator
+            return options
+        for key in self.SNOWFLAKE_OPTION_KEYS:
+            options.pop(key, None)
+        return options
 
     def _on_test(self) -> None:
         cfg = self._build_config()
