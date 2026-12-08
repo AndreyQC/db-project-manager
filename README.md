@@ -1,6 +1,6 @@
 # db-project-manager
 
-Инструмент для работы со структурой баз данных (PostgreSQL/Greenplum; Snowflake/MSSQL/MySQL — в планах): чтение метаданных каталога, генерация дерева SQL-файлов (по одному на объект), построение графа зависимостей, валидация деплоя на пустую временную БД, и (в будущих фазах) миграции.
+Инструмент для работы со структурой баз данных (PostgreSQL/Greenplum; Snowflake — подключение и reverse-engineering, деплой в планах; MSSQL/MySQL — в планах): чтение метаданных каталога, генерация дерева SQL-файлов (по одному на объект), построение графа зависимостей, валидация деплоя на пустую временную БД, и (в будущих фазах) миграции.
 
 > Статус: Phase 15 — GUI deploy plan/apply + Plan Viewer готов: CLI-команды `deploy plan`/`deploy apply` (Phase 12) теперь доступны из GUI с preflight-warning, Plan Viewer для просмотра `plan.json` и цепочкой analyze → plan → apply.
 
@@ -20,6 +20,12 @@
 
 ### Phase 20 — Профайлинг таблиц (PG + GP)
 - **Собственный SQL-профайлер**: агрегаты считает сама БД (один скан на таблицу), наружу — только итоги. Отдельные генераторы для Postgres 18 и Greenplum 6 (сэмпл `random() < p`, ядро GP 6 = PG 9.4). JSON-профили без HTML. Opt-in через блок `profiling:` подключения; ANALYZE никогда не запускается.
+
+### Phase 21 — Snowflake (подключение + reverse-engineering)
+- **Подключение** создаётся в GUI (`db-pm-gui`): тип БД `snowflake`, порт 443. При этом типе диалог показывает **Warehouse**, **Schema**, **Role** (необязательные) и **Authenticator** — `External Browser Authenticator` (вход через браузер, пароль не нужен, токен кэшируется в хранилище Windows). Значения сохраняются в `options:` файла подключения и читаются CLI (`reverse-engineer --connection-file`).
+- **Reverse-engineering**: чтение структуры (таблицы с ограничениями, view, materialized view, sequence, функции, процедуры) через SHOW + INFORMATION_SCHEMA + GET_DDL, генерация кодовой базы, `graph build` / `graph validate`.
+- **Не поддерживается**: команды `deploy …`, `profile`, `yaml generate`.
+- Драйвер ставится отдельно: `uv sync --extra snowflake`. Живая проверка на реальном аккаунте на 2026-12-08 не выполнялась.
 
 ## Требования
 
