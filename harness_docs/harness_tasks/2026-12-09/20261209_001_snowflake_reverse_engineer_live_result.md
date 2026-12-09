@@ -27,6 +27,7 @@
 | `84d043b` | `read_only`: поле подключения и чекбокс; deploy validate/apply/reset, init-service-schema, MCP `run_script` отказывают до подключения |
 | `5552618` | «Выбрать…» — список схем подключения в фоновом потоке (`SchemaPickerDialog`, `SchemaListWorker`, `list_schema_names`) |
 | `a101fae` | Ограничения через `SHOW PRIMARY / IMPORTED / UNIQUE KEYS` вместо `INFORMATION_SCHEMA.KEY_COLUMN_USAGE` (live-находка 002003); составные ключи; один проход на схему |
+| `374e478` | `GET_DDL(..., TRUE)` — процедуры/функции в кодовой базе с полным именем (по умолчанию Snowflake отдаёт имя без схемы) |
 
 ## Live-прогоны
 
@@ -39,6 +40,7 @@
 | CLI | `CIS_DSP_PER` | 266 view | SELECT 267, SHOW 7, прочих 0 |
 | CLI | `CDS_DWH` | 451 таблица | SELECT 452, SHOW 10, прочих 0 |
 | CLI | `CIS_DMT_EMI`, `CIS_DMT_IRS`, `CIS_DSP_PER` | 51+20 таблиц, 8+266 view | SELECT 374, SHOW 28, прочих 0 |
+| CLI (точечно) | `CIS_DMT_PER` — только процедуры | 30 пользовательских процедур (перегрузка `SP_BUILD_WD_REP_SF` — 2 файла) | 30 GET_DDL через адаптер, 6,6 с; 30 файлов, все `CREATE` со схемой |
 
 Итоговое дерево `C:/temp/db-pm-output/2026-12-09/DEV_CIS`: **832 файла, 522
 таблицы, 274 view**, 4 схемы + `__deploy`; двойных `CREATE VIEW` — 0;
@@ -81,6 +83,13 @@
    warehouse из подключения и только SELECT/SHOW; служебные `ALTER SESSION …
    autocommit`, `COMMIT`, `USE WAREHOUSE` отправляет драйвер при открытии
    сессии, не адаптер.
+10. **`GET_DDL` по умолчанию не квалифицирует имя** — `CREATE OR REPLACE
+    PROCEDURE "SP_FA_BUILD"(…)` без схемы; с третьим аргументом `TRUE` —
+    `DEV_CIS.CIS_DMT_PER.SP_FA_BUILD(…)`. Исправлено (`374e478`); проверено на
+    всех 30 процедурах `CIS_DMT_PER` (`LESSONS §85`). Процедуры: `SHOW
+    PROCEDURES` + `GET_DDL` по сигнатуре из `arguments` (`RETURN …`
+    отбрасывается), перегрузки — отдельные файлы с хешем сигнатуры, в каждом
+    файле один `CREATE`.
 
 ## Гарантия «только чтение» — доказательства
 
@@ -99,15 +108,16 @@
 
 ## Проверки
 
-- `uv run --no-sync pytest` — **1458 passed, 14 skipped, 45 deselected**
+- `uv run --no-sync pytest` — **1459 passed, 14 skipped, 45 deselected**
   (строкa итогов; код выхода pytest на машине автора ненадёжен); ruff чисто.
 - `db-pm reverse-engineer --help` — ключ `--schemas` виден.
 - Живые прогоны — только чтение; `deploy …` не запускались.
 
 ## Известные ограничения / NOT done
 
-1. `CIS_DMT_PER` (697 таблиц + 277 view, ~16 минут) не прогнан: лимит команды
-   инструмента — 10 минут. Запускается пользователем в GUI/CLI без лимита.
+1. `CIS_DMT_PER` (697 таблиц + 277 view, ~16 минут) целиком не прогнан: лимит
+   команды инструмента — 10 минут. Процедуры этой схемы проверены точечно (30
+   шт., см. выше); полный прогон — в GUI/CLI без лимита.
 2. GUI после исправления не перепроверен: первый запуск пользователя упал на
    `KEY_COLUMN_USAGE`; требуется перезапуск GUI и повтор.
 3. FK на живых данных не встретились ни в одной из пяти схем — рендеринг FK
