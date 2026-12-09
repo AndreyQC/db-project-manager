@@ -274,6 +274,16 @@ def reverse_engineer(
         Optional[Path],
         typer.Option("--output", "-o", help="Output directory. Defaults to config paths.default_output_dir."),
     ] = None,
+    schemas: Annotated[
+        Optional[str],
+        typer.Option(
+            "--schemas",
+            help=(
+                "Только эти схемы: имена и маски * / ? через запятую (без учёта регистра). "
+                "Поддерживается Snowflake; для остальных СУБД — отказ до подключения."
+            ),
+        ),
+    ] = None,
     config: Annotated[
         Optional[Path],
         typer.Option("--config", help="Path to config.yaml. Defaults to ./config.yaml if present."),
@@ -291,7 +301,7 @@ def reverse_engineer(
 
     service = build_default_service()
     try:
-        result = service.run(conn_cfg, out_dir, progress=progress)
+        result = service.run(conn_cfg, out_dir, progress=progress, schemas=schemas)
     except ReverseEngineerError as e:
         typer.secho(f"Ошибка: {e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from e

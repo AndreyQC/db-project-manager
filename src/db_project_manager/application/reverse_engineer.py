@@ -66,6 +66,7 @@ class ReverseEngineerService:
         conn_cfg: ConnectionConfig,
         output_dir: str | Path,
         progress: ProgressCallback | None = None,
+        schemas: str | None = None,
     ) -> Path:
         """Run reverse engineering and return the generated tree root.
 
@@ -74,9 +75,25 @@ class ReverseEngineerService:
             output_dir: Root directory for generated files. A per-database
                 subdirectory is created underneath.
             progress: Optional callback receiving (message, current, total).
+            schemas: Optional schema filter — names and ``*`` / ``?`` masks,
+                comma-separated (task 20261209_001). Applied for this run
+                only, via ``options.schemas``; the connection file is not
+                touched. Only adapters with ``supports_schema_filter``
+                (Snowflake) accept it — others are refused before connecting.
         """
         output_dir = Path(output_dir)
         adapter = self._adapter_factory(conn_cfg)
+        schema_filter = schemas.strip() if isinstance(schemas, str) else schemas
+        if schema_filter:
+            if not getattr(adapter, "supports_schema_filter", False):
+                raise ReverseEngineerError(
+                    f"Фильтр схем не поддерживается подключениями типа {conn_cfg.type!r}; "
+                    f"очистите поле «Схемы» или используйте подключение с поддержкой фильтра "
+                    f"(сейчас — Snowflake)."
+                )
+            conn_cfg = conn_cfg.model_copy(
+                update={"options": {**conn_cfg.options, "schemas": schema_filter}}
+            )
 
         try:
             total = 5 if self._qualify_service is not None else 4

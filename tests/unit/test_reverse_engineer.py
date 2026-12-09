@@ -337,3 +337,69 @@ def test_re_custom_service_schema_name(tmp_path) -> None:
 
     assert (out / "my_deploy" / "tables" / "schema_version.sql").is_file()
     assert not (out / "__deploy").is_dir()
+
+
+# --- schema filter (task 20261209_001) -------------------------------------
+
+
+class _RecordingAdapter(FakeAdapter):
+    """FakeAdapter that remembers the config it was connected with."""
+
+    supports_schema_filter = True
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.connected_cfg: ConnectionConfig | None = None
+
+    def connect(self, cfg: ConnectionConfig) -> None:
+        self.connected_cfg = cfg
+        super().connect(cfg)
+
+
+def test_schemas_filter_reaches_adapter_options(tmp_path) -> None:
+    adapter = _RecordingAdapter()
+    service = ReverseEngineerService(adapter_factory=lambda _cfg: adapter)
+
+    service.run(_cfg(), tmp_path, schemas="A, B*")
+
+    assert adapter.connected_cfg is not None
+    assert adapter.connected_cfg.options["schemas"] == "A, B*"
+
+
+def test_schemas_filter_does_not_mutate_caller_config(tmp_path) -> None:
+    adapter = _RecordingAdapter()
+    service = ReverseEngineerService(adapter_factory=lambda _cfg: adapter)
+    cfg = _cfg()
+
+    service.run(cfg, tmp_path, schemas="A")
+
+    assert "schemas" not in cfg.options
+
+
+def test_schemas_filter_unsupported_adapter_refused(tmp_path) -> None:
+    adapter = FakeAdapter()  # no supports_schema_filter — PG/GP/CH behaviour
+    service = ReverseEngineerService(adapter_factory=lambda _cfg: adapter)
+
+    with pytest.raises(ReverseEngineerError, match="Фильтр схем не поддерживается"):
+        service.run(_cfg(), tmp_path, schemas="A")
+    assert not adapter.connected
+
+
+def test_schemas_blank_is_noop(tmp_path) -> None:
+    adapter = _RecordingAdapter()
+    service = ReverseEngineerService(adapter_factory=lambda _cfg: adapter)
+
+    service.run(_cfg(), tmp_path, schemas="   ")
+
+    assert adapter.connected_cfg is not None
+    assert "schemas" not in adapter.connected_cfg.options
+
+
+def test_read_only_connection_allows_reverse_engineer(tmp_path) -> None:
+    """RE reads only — the read_only flag must not block it."""
+    adapter = _RecordingAdapter()
+    service = ReverseEngineerService(adapter_factory=lambda _cfg: adapter)
+
+    out = service.run(_cfg().model_copy(update={"read_only": True}), tmp_path)
+
+    assert (out / "dbpm.manifest.json").is_file()

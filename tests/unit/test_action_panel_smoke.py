@@ -376,3 +376,11 @@ def test_reset_dialog_settings_roundtrip(qapp, tmp_path):
     s = dlg.settings()
     assert s.dry_run is True
     assert s.confirm_understands_risk is True
+
+
+def test_reverse_engineer_dialog_roundtrips_schemas(qapp, tmp_path):
+    """The schema filter field survives settings() (task 20261209_001)."""
+    dlg = ReverseEngineerDialog(
+        ConnectionStore(tmp_path), ReverseEngineerSettings(connection="qr", schemas="A, B*")
+    )
+    assert dlg.settings().schemas == "A, B*"
