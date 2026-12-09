@@ -1,0 +1,125 @@
+# Phase 21 — live-смоук Snowflake: «Создать проект базы» (reverse-engineer) на реальном аккаунте (result)
+
+> Контекст:
+> - `harness_docs/harness_tasks/2026-12-09/20261209_001_snowflake_reverse_engineer_live_plan.md`
+>   — план и решения (1–19).
+> - `harness_docs/harness_tasks/2026-11-03/20261103_002_snowflake_connect_re_result.md`
+>   — Phase 21: S1–S4, чек-лист live-смоука.
+> - `harness_docs/harness_tasks/2026-12-08/20261208_001_snowflake_connection_dialog_result.md`
+>   — параметры Snowflake в GUI.
+> - `LESSONS_LEARNED.md` §82–84 — находки этого смоука.
+
+**Дата:** 2026-12-09
+**Статус:** закрыт по инструментальной части и live-проверке таблиц/view/графа.
+Открыто: прогон `CIS_DMT_PER` (974 объекта, ~16 минут — не влезает в лимит
+инструмента) и повторная проверка GUI после исправления.
+
+---
+
+## Что сделано (коммиты)
+
+| Коммит | Содержание |
+|---|---|
+| `40f9fa8`, `731e804`, `602b34d` | план, дополнения по согласованию, статус |
+| `b7318c5` | Адаптер: `SHOW … IN`, pyformat `%(name)s`, `kind = TABLE`, пропуск встроенных рутин, запрос view из полного `CREATE … AS`, сигнатуры рутин, `CURRENT_DATABASE()`, экранирование имён, белые списки запросов, фильтр схем |
+| `3cb9686` | Неквотированные имена колонок view fold'ятся в UPPER перед сверкой с `INFORMATION_SCHEMA` (live-находка) |
+| `194a65e` | Фильтр схем: `schemas` у сервиса, `--schemas` в CLI, поле «Схемы» в диалоге «Создать проект базы», Copy CLI; заголовок без «PG» |
+| `84d043b` | `read_only`: поле подключения и чекбокс; deploy validate/apply/reset, init-service-schema, MCP `run_script` отказывают до подключения |
+| `5552618` | «Выбрать…» — список схем подключения в фоновом потоке (`SchemaPickerDialog`, `SchemaListWorker`, `list_schema_names`) |
+| `a101fae` | Ограничения через `SHOW PRIMARY / IMPORTED / UNIQUE KEYS` вместо `INFORMATION_SCHEMA.KEY_COLUMN_USAGE` (live-находка 002003); составные ключи; один проход на схему |
+
+## Live-прогоны
+
+Все прогоны — чтение метаданных; файлы только локально. Подключение
+`connections/DEV_CIS.yaml`: `read_only: true`, warehouse/role из файла,
+`authenticator: externalbrowser`.
+
+| Прогон | Схемы | Объекты | Операторы (адаптер) |
+|---|---|---|---|
+| CLI | `CIS_DSP_PER` | 266 view | SELECT 267, SHOW 7, прочих 0 |
+| CLI | `CDS_DWH` | 451 таблица | SELECT 452, SHOW 10, прочих 0 |
+| CLI | `CIS_DMT_EMI`, `CIS_DMT_IRS`, `CIS_DSP_PER` | 51+20 таблиц, 8+266 view | SELECT 374, SHOW 28, прочих 0 |
+
+Итоговое дерево `C:/temp/db-pm-output/2026-12-09/DEV_CIS`: **832 файла, 522
+таблицы, 274 view**, 4 схемы + `__deploy`; двойных `CREATE VIEW` — 0;
+`graph build` — 832 вершины, 183 ребра; `graph validate` — циклов и висячих
+ссылок нет. Таблицы: 451 PK, 10 852 `DEFAULT`, комментарии колонок и таблиц
+на месте; составной PK из 7 колонок — в порядке `key_sequence`. Манифест:
+`db_type=snowflake`, `database=DEV_CIS`, `source_version` — calver (в БД нет
+`__deploy`).
+
+## Находки живого прогона
+
+1. **`SHOW … IN`** — без `IN` Snowflake отвечает syntax error (находка плана 1);
+   подтверждено, исправлено.
+2. **`%(name)s`** — единственная рабочая привязка драйвера; `:name` и `?` нет.
+3. **Встроенные рутины** — `SHOW PROCEDURES` возвращает 34 встроенные
+   процедуры на схему; `is_builtin = 'Y'` пропускаются, GET_DDL по ним не
+   идёт.
+4. **`text` view** — полный `CREATE … AS <query>`; извлекается запрос после
+   `AS` верхнего уровня, у CTE-вью результат начинается с `WITH`; один
+   `CREATE` на файл.
+5. **Регистр идентификаторов** — неквотированные имена Snowflake fold'ит в
+   UPPER (`partition_date` → `PARTITION_DATE`); сравнение списка колонок
+   ведётся в пространстве идентификаторов (`LESSONS §83`).
+6. **`KEY_COLUMN_USAGE` недоступна роли** — `002003 … not authorized` с ролью из
+   подключения, при этом `COLUMNS` и `TABLE_CONSTRAINTS` читались. Ограничения
+   переведены на `SHOW PRIMARY / IMPORTED / UNIQUE KEYS`: без warehouse, без
+   INFORMATION_SCHEMA-прав, один проход на схему, составные ключи сохраняются
+   (`LESSONS §82`).
+7. **`SHOW TABLES` на этом аккаунте view не возвращает** — view приходят
+   только из `SHOW VIEWS`; фильтр `kind = TABLE` оставлен как защита, в логе
+   пропусков не было.
+8. **Кэш SSO-токена не срабатывает** — записи `ID_TOKEN` в Windows Credential
+   Manager нет, драйвер 3.18.1 при каждом `externalbrowser`-connect строит
+   SSO-URL и вызывает браузер; вход завершается за ~1 с, пока жива сессия
+   Microsoft. `client_store_temporary_credential` оставлен, но «connect без
+   браузера» на этом аккаунте не подтверждается (`LESSONS §84`).
+9. **Задержка журнала** — `INFORMATION_SCHEMA.QUERY_HISTORY` показывает запросы
+   с задержкой (в момент проверки видно только последние ~70 с сессии) и
+   смешивает сессии пользователя. Атрибуция — по `SESSION_ID`: у наших сессий
+   warehouse из подключения и только SELECT/SHOW; служебные `ALTER SESSION …
+   autocommit`, `COMMIT`, `USE WAREHOUSE` отправляет драйвер при открытии
+   сессии, не адаптер.
+
+## Гарантия «только чтение» — доказательства
+
+- Драйвер вызывается в адаптере в четырёх местах (`PING`, `_show`, `_exec`,
+  `run_query`); на каждом — проверка до отправки. Reverse-engineer может
+  отправить только 10 команд SHOW (перечни + ключи) и 4 шаблона SELECT
+  (`queries.py`, белые списки `SHOW_COMMANDS` / `RE_STATEMENTS`).
+- `run_query` (MCP, профайлинг) пропускает один стейтмент, классифицированный
+  read-only; DDL/DML/`CALL`/`COPY`/многостейтментные скрипты отклоняются до
+  драйвера (тесты).
+- Все пишущие методы адаптера — заглушки `NotSupportedError`.
+- `read_only: true` в подключении: deploy validate/apply/reset,
+  init-service-schema и MCP `run_script` отказывают до подключения.
+- Live-счётчик адаптера по каждому прогону: `прочих: 0`; серверный журнал по
+  нашим `SESSION_ID` — только SELECT/SHOW.
+
+## Проверки
+
+- `uv run --no-sync pytest` — **1458 passed, 14 skipped, 45 deselected**
+  (строкa итогов; код выхода pytest на машине автора ненадёжен); ruff чисто.
+- `db-pm reverse-engineer --help` — ключ `--schemas` виден.
+- Живые прогоны — только чтение; `deploy …` не запускались.
+
+## Известные ограничения / NOT done
+
+1. `CIS_DMT_PER` (697 таблиц + 277 view, ~16 минут) не прогнан: лимит команды
+   инструмента — 10 минут. Запускается пользователем в GUI/CLI без лимита.
+2. GUI после исправления не перепроверен: первый запуск пользователя упал на
+   `KEY_COLUMN_USAGE`; требуется перезапуск GUI и повтор.
+3. FK на живых данных не встретились ни в одной из пяти схем — рендеринг FK
+   и составных FK подтверждён юнит-тестами, не живой базой.
+4. Кэш SSO-токена не работает на этом аккаунте (см. находку 8); каждый запуск
+   вызывает браузерный flow.
+5. Комментарии колонок в `CIS_DSP_PER` отсутствуют в самой БД — 0 комментариев
+   в файлах отражает источник.
+6. Батч-чтение INFORMATION_SCHEMA не делалось: замер — ~1 с на объект,
+   0,95 с/объект на 451 таблице; полная база (~900 объектов) — 15+ минут,
+   поэтому задача вынесена в BACKLOG.
+
+---
+
+*Файл: `harness_docs/harness_tasks/2026-12-09/20261209_001_snowflake_reverse_engineer_live_result.md`*
