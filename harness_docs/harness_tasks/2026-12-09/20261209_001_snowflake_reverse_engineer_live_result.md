@@ -133,3 +133,8 @@
 ---
 
 *Файл: `harness_docs/harness_tasks/2026-12-09/20261209_001_snowflake_reverse_engineer_live_result.md`*
+
+7. **`object_key` в autodoc — с префиксом PG.** Все файлы Snowflake-кодовой
+   базы содержат `object_key: pg_database/DEV_CIS/...` — префикс зашит в
+   `infrastructure/sql/autodoc.py`; для Snowflake ожидается `sf_database/...`
+   (аналогично `gp_`/`ch_`/`mssql_`). Записано в BACKLOG (P2).
