@@ -14,6 +14,13 @@ Object sources (see queries.py docstring):
 * columns/constraints — INFORMATION_SCHEMA with bind parameters;
 * routine bodies — ``GET_DDL`` (views take their query from SHOW text).
 
+Read-only by construction (task 20261209_001): the driver is reached in
+exactly four places (``PING``, ``_show``, ``_exec``, ``run_query``) and each
+one is checked before anything is sent. Reverse engineering may only issue
+the allowlisted SHOW commands and statement templates of ``queries.py``;
+``run_query`` passes a single statement classified read-only. Every mutating
+method is a stub that raises before touching the connection.
+
 Account identifier mapping (no domain-model changes, plan §Architecture):
 
 * ``options.account`` wins over everything;
@@ -31,12 +38,15 @@ MVP limitations (documented in the plan / result):
   (``<seq>.NEXTVAL``) is dropped, the column is emitted plain;
 * CHECK constraints are skipped (Snowflake CHECK is hybrid-table-only);
 * indexes: Snowflake has none on standard tables (hybrid-table indexes
-  are out of MVP) — ``indexes: []``.
+  are out of MVP) — ``indexes: []``;
+* only ``kind = TABLE`` rows of ``SHOW TABLES`` are read (external, dynamic
+  and other table kinds are skipped and counted).
 """
 
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any, ClassVar
 
 from loguru import logger
@@ -52,6 +62,15 @@ from db_project_manager.infrastructure.database.base import (
 )
 from db_project_manager.infrastructure.database.postgres.keywords import get_reserved
 from db_project_manager.infrastructure.database.snowflake import queries as q
+from db_project_manager.infrastructure.database.snowflake.schema_filter import (
+    parse_schema_filter,
+    select_schemas,
+)
+from db_project_manager.infrastructure.database.snowflake.sql_text import (
+    extract_view_query,
+    parse_routine_signature,
+)
+from db_project_manager.infrastructure.sql.classify import classify_script
 
 #: Host suffixes Snowflake routes by; the account is the host minus suffix.
 _HOST_SUFFIXES = (".privatelink.snowflakecomputing.com", ".snowflakecomputing.com")
@@ -61,6 +80,15 @@ _HOST_SUFFIXES = (".privatelink.snowflakecomputing.com", ".snowflakecomputing.co
 _AUTH_EXTERNALBROWSER = "externalbrowser"
 _AUTH_PASSWORD = "snowflake"
 _MVP_AUTHENTICATORS = (_AUTH_EXTERNALBROWSER, _AUTH_PASSWORD)
+
+#: sqlglot dialect of the statements ``run_query`` may see.
+_DIALECT = "snowflake"
+
+#: Identifiers that need no quoting inside a GET_DDL name string: the server
+#: folds unquoted names to upper case, so an upper-case name reads the same
+#: quoted or not; anything else (lower case of a quoted name, special
+#: characters) is quoted.
+_UNQUOTED_RE = re.compile(r"[A-Z_][A-Z0-9_$]*")
 
 #: Message shared by all deliberate deploy/reset/safety stubs.
 _DEPLOY_STUB_MSG = (
@@ -136,13 +164,13 @@ def build_connect_kwargs(cfg: ConnectionConfig) -> dict[str, Any]:
 
 def _json_safe(value: Any) -> Any:
     """Stringify driver-specific types so rows stay JSON-serializable."""
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if value is None or isinstance(value, str | int | float | bool):
         return value
     return str(value)
 
 
 class SnowflakeAdapter(DatabaseAdapter):
-    """Adapter for Snowflake (Phase 21 MVP: connect + run_query; RE — S2)."""
+    """Adapter for Snowflake (Phase 21 MVP: connect + run_query + RE)."""
 
     # Snowflake has no read-only transactions in the PG sense, and the
     # per-statement timeout (STATEMENT_TIMEOUT_IN_SECONDS) is a session-level
@@ -150,9 +178,18 @@ class SnowflakeAdapter(DatabaseAdapter):
     supports_readonly_txn: ClassVar[bool] = False
     supports_statement_timeout: ClassVar[bool] = False
 
+    #: The adapter honours the ``options.schemas`` reverse-engineering filter
+    #: (task 20261209_001); the service checks this before connecting.
+    supports_schema_filter: ClassVar[bool] = True
+
+    #: System schema excluded from RE (the only one INFORMATION_SCHEMA-level).
+    _SYSTEM_SCHEMAS = frozenset({"INFORMATION_SCHEMA"})
+
     def __init__(self) -> None:
         self._conn: Any = None
         self._cfg: ConnectionConfig | None = None
+        #: Sent statements per first keyword — the read-only evidence line.
+        self._stmt_counts: Counter[str] = Counter()
 
     # ------------------------------------------------------------------ #
     # connection lifecycle
@@ -186,6 +223,7 @@ class SnowflakeAdapter(DatabaseAdapter):
             ) from e
         try:
             cur = conn.cursor()
+            self._note(q.PING)
             cur.execute(q.PING)
             cur.close()
         except Exception as e:
@@ -219,35 +257,41 @@ class SnowflakeAdapter(DatabaseAdapter):
     # Phase 1: reverse-engineering surface
     # ------------------------------------------------------------------ #
 
-    #: Identifier whitelist for SHOW-scope/GET_DDL interpolation (SHOW cannot
-    #: bind parameters; GET_DDL's fq string goes through a bind anyway).
-    _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
-
-    #: System schema excluded from RE (the only one INFORMATION_SCHEMA-level).
-    _SYSTEM_SCHEMAS = frozenset({"INFORMATION_SCHEMA"})
-
     def get_database_structure(self) -> dict[str, Any]:
         """Return the full database structure as a nested dict.
 
         Same shape as the PG adapter ({"schemas": [...], "reserved_keywords",
         "extensions", "database"}) so SQLGenerator renders unchanged. Per
-        schema: tables (regular + transient), views, materialized_views,
+        schema: tables (``kind = TABLE``), views, materialized_views,
         sequences, functions, procedures; ``indexes: []`` (Snowflake has no
         standard-table indexes), ``enums: []``.
+
+        The database name comes from the server (``CURRENT_DATABASE()``).
+        ``options.schemas`` (task 20261209_001) limits the run to the matching
+        schemas — the excluded ones are never read.
         """
         self._require_connection()
-        db = self._cfg.database if self._cfg else None
-        self._validate_ident(db, "database")
-        db_scope = f"DATABASE {self._qident(db)}"
+        before = self._stmt_counts.copy()
+        db_rows = self._exec(q.CURRENT_DATABASE)
+        db = str(db_rows[0][0] or "").strip() if db_rows else ""
+        if not db:
+            raise DatabaseError("Snowflake: CURRENT_DATABASE() вернул пустое имя базы")
+
+        patterns = parse_schema_filter(self._cfg.options.get("schemas") if self._cfg else None)
+        rows = self._select_schema_rows(self._show(q.SHOW_SCHEMAS, f"DATABASE {self._qident(db)}"), patterns)
 
         schemas = []
-        for row in self._show("SCHEMAS", db_scope):
+        for row in rows:
             name = str(row.get("name") or "")
-            if not name or name.upper() in self._SYSTEM_SCHEMAS:
-                continue
-            schemas.append(self._get_schema_structure(db, name, row.get("comment")))
+            if name and name.upper() not in self._SYSTEM_SCHEMAS:
+                schemas.append(self._get_schema_structure(db, name, row.get("comment")))
+        if patterns is not None and not schemas:
+            raise DatabaseError(
+                "Snowflake: фильтр схем выбрал только служебные схемы (INFORMATION_SCHEMA)"
+            )
 
         logger.info(f"Структура получена: схем = {len(schemas)}")
+        logger.info(f"Snowflake RE: операторов отправлено — {self._statement_log(before)}")
         return {
             "schemas": schemas,
             "reserved_keywords": get_reserved(),
@@ -264,39 +308,96 @@ class SnowflakeAdapter(DatabaseAdapter):
             "indexes": [],
             "views": self._get_views(db, schema),
             "materialized_views": self._get_matviews(db, schema),
-            "functions": self._get_routines(db, schema, "USER FUNCTIONS", "FUNCTION"),
-            "procedures": self._get_routines(db, schema, "PROCEDURES", "PROCEDURE"),
+            "functions": self._get_routines(db, schema, q.SHOW_FUNCTIONS, "FUNCTION"),
+            "procedures": self._get_routines(db, schema, q.SHOW_PROCEDURES, "PROCEDURE"),
             "enums": [],
         }
 
+    def _select_schema_rows(
+        self, rows: list[dict[str, Any]], patterns: tuple[str, ...] | None
+    ) -> list[dict[str, Any]]:
+        """Apply the schema filter to the SHOW SCHEMAS rows.
+
+        An exact name that matches nothing is an error — a typo must not turn
+        into a silently smaller codebase; an empty mask is a warning only.
+        """
+        if patterns is None:
+            return rows
+        names = [str(row.get("name") or "") for row in rows]
+        selection = select_schemas(names, patterns)
+        if selection.missing_exact:
+            raise DatabaseError(
+                f"Snowflake: фильтр схем — в базе нет схем с именами: {', '.join(selection.missing_exact)}"
+            )
+        for pattern in selection.empty_masks:
+            logger.warning(f"Snowflake: фильтр схем — маска {pattern!r} не совпала ни с одной схемой")
+        if not selection.selected:
+            raise DatabaseError("Snowflake: фильтр схем не выбрал ни одной схемы")
+        chosen = set(selection.selected)
+        kept = [row for row in rows if str(row.get("name") or "") in chosen]
+        logger.info(
+            f"Snowflake: фильтр схем — схем в базе {len(rows)}, выбрано {len(kept)}, "
+            f"пропущено {len(rows) - len(kept)}"
+        )
+        return kept
+
     # --- SHOW / GET_DDL plumbing -------------------------------------------
 
-    @classmethod
-    def _validate_ident(cls, name: Any, what: str = "identifier") -> str:
-        if not cls._IDENT_RE.match(str(name or "")):
-            raise DatabaseError(f"Недопустимое имя {what}: {name!r}")
-        return str(name)
+    @staticmethod
+    def _qident(name: Any) -> str:
+        """Quote a server-sourced identifier for a SHOW scope.
+
+        The names come from the server's own SHOW output, so the only job is
+        to keep them one identifier: ``"`` is doubled, anything else is legal
+        inside quotes (hyphens, dots, spaces, non-Latin letters).
+        """
+        return '"' + str(name or "").replace('"', '""') + '"'
 
     @classmethod
-    def _qident(cls, name: str) -> str:
-        """Quote an already-validated identifier for SHOW scope text."""
-        cls._validate_ident(name)
-        return f'"{name}"'
+    def _ddl_ident(cls, name: str) -> str:
+        """Identifier for a GET_DDL name string (quoted only when it must be)."""
+        return name if _UNQUOTED_RE.fullmatch(name) else cls._qident(name)
+
+    @staticmethod
+    def _schema_scope(db: str, schema: str) -> str:
+        return f'SCHEMA {SnowflakeAdapter._qident(db)}.{SnowflakeAdapter._qident(schema)}'
+
+    def _note(self, sql: str) -> None:
+        """Count a statement that is about to be sent, by its first keyword."""
+        first = sql.lstrip().split(None, 1)
+        self._stmt_counts[(first[0] if first else "").upper()] += 1
+
+    def _statement_log(self, since: Counter | None = None) -> str:
+        """Sent statements per type for one run: ``SELECT: n, SHOW: m, прочих: 0``."""
+        counts = self._stmt_counts - (since if since is not None else Counter())
+        selects = counts.get("SELECT", 0)
+        shows = counts.get("SHOW", 0)
+        others = sum(counts.values()) - selects - shows
+        return f"SELECT: {selects}, SHOW: {shows}, прочих: {others}"
 
     def _show(self, command: str, scope: str) -> list[dict[str, Any]]:
-        """Run a SHOW command, return rows as dicts keyed by column name."""
+        """Run an allowlisted SHOW command, return rows as dicts keyed by column name."""
+        if command not in q.SHOW_COMMANDS:
+            raise DatabaseError(f"Snowflake: SHOW {command!r} — команда вне белого списка адаптера")
+        sql = f"SHOW {command} IN {scope}"
+        self._note(sql)
         cur = self._conn.cursor()
         try:
-            cur.execute(f"SHOW {command} {scope}")
+            cur.execute(sql)
             cols = [d[0] for d in cur.description or []]
-            return [dict(zip(cols, row)) for row in cur.fetchall()]
+            return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
         except Exception as e:
             raise DatabaseError(f"Snowflake SHOW {command} failed: {e}") from e
         finally:
             cur.close()
 
     def _exec(self, query: str, params: dict[str, Any] | None = None) -> list[tuple]:
-        """Run a bind-parameter query, return raw rows."""
+        """Run an allowlisted bind-parameter query, return raw rows."""
+        if query.strip() not in q.RE_STATEMENTS:
+            raise DatabaseError(
+                f"Snowflake: запрос вне белого списка адаптера: {query.strip()[:60]!r}"
+            )
+        self._note(query)
         cur = self._conn.cursor()
         try:
             cur.execute(query, params or {})
@@ -316,12 +417,25 @@ class SnowflakeAdapter(DatabaseAdapter):
     # --- per-kind builders ---------------------------------------------------
 
     def _get_tables(self, db: str, schema: str) -> list[dict[str, Any]]:
+        """Regular tables.
+
+        ``SHOW TABLES`` lists views and the other table kinds too; only
+        ``kind = TABLE`` is read, the rest is skipped and counted.
+        """
         tables = []
-        for row in self._show("TABLES", f"SCHEMA {self._qident(db)}.{self._qident(schema)}"):
+        skipped: Counter[str] = Counter()
+        for row in self._show(q.SHOW_TABLES, self._schema_scope(db, schema)):
             name = str(row.get("name") or "")
             if not name:
                 continue
+            kind = str(row.get("kind") or "").strip().upper() or "TABLE"
+            if kind != "TABLE":
+                skipped[kind] += 1
+                continue
             tables.append(self._build_table(db, schema, name, row.get("comment")))
+        if skipped:
+            detail = ", ".join(f"{k}: {v}" for k, v in sorted(skipped.items()))
+            logger.warning(f"Snowflake RE: схема {schema} — в SHOW TABLES пропущено ({detail})")
         return tables
 
     def _build_table(self, db: str, schema: str, name: str, comment: Any) -> dict[str, Any]:
@@ -413,25 +527,60 @@ class SnowflakeAdapter(DatabaseAdapter):
                 entry["definition"] = f"UNIQUE ({cols})"
         return list(grouped.values())
 
+    def _object_columns(self, schema: str, name: str) -> list[dict[str, Any]]:
+        """Column names and comments of a view / materialized view."""
+        return [
+            {"name": c[0], "comment": c[7]}
+            for c in self._exec(q.GET_COLUMNS, {"schema": schema, "table": name})
+        ]
+
+    def _view_definition(
+        self,
+        schema: str,
+        name: str,
+        text: str,
+        columns: list[dict[str, Any]],
+        what: str,
+    ) -> str:
+        """Query text of a view / materialized view, with the leading space the templates need.
+
+        SHOW ``text`` is the whole ``CREATE ... VIEW`` statement while the
+        shared templates add their own ``CREATE ... AS`` — a second one is
+        the double-CREATE bug of LESSONS §58. A declared column list that
+        renames the query's output cannot be dropped silently: it is checked
+        against INFORMATION_SCHEMA.COLUMNS and a mismatch is an error naming
+        the object.
+        """
+        try:
+            query, declared = extract_view_query(text)
+        except ValueError as e:
+            raise DatabaseError(
+                f"Snowflake: {what} {schema}.{name}: не удалось извлечь запрос из text ({e})"
+            ) from e
+        if declared is not None:
+            actual = tuple(str(c["name"]) for c in columns)
+            if actual != declared:
+                raise DatabaseError(
+                    f"Snowflake: {what} {schema}.{name}: список колонок в text не совпадает "
+                    f"с INFORMATION_SCHEMA.COLUMNS ({', '.join(declared)} ≠ {', '.join(actual)})"
+                )
+        return " " + query
+
     def _get_views(self, db: str, schema: str) -> list[dict[str, Any]]:
         views = []
-        for row in self._show("VIEWS", f"SCHEMA {self._qident(db)}.{self._qident(schema)}"):
+        for row in self._show(q.SHOW_VIEWS, self._schema_scope(db, schema)):
             name = str(row.get("name") or "")
             if not name:
                 continue
-            # The shared templates render "AS{{ definition }}" — pg_get_viewdef
-            # arrives with leading whitespace, SHOW text does not: add one.
-            definition = " " + str(row.get("text") or "").strip().rstrip(";")
-            columns = [
-                {"name": c[0], "comment": c[7]}
-                for c in self._exec(q.GET_COLUMNS, {"schema": schema, "table": name})
-            ]
+            columns = self._object_columns(schema, name)
             views.append(
                 {
                     "schema": schema,
                     "name": name,
                     "comment": row.get("comment"),
-                    "definition": definition,
+                    "definition": self._view_definition(
+                        schema, name, str(row.get("text") or ""), columns, "view"
+                    ),
                     "columns": columns,
                 }
             )
@@ -439,15 +588,11 @@ class SnowflakeAdapter(DatabaseAdapter):
 
     def _get_matviews(self, db: str, schema: str) -> list[dict[str, Any]]:
         matviews = []
-        for row in self._show("MATERIALIZED VIEWS", f"SCHEMA {self._qident(db)}.{self._qident(schema)}"):
+        for row in self._show(q.SHOW_MATERIALIZED_VIEWS, self._schema_scope(db, schema)):
             name = str(row.get("name") or "")
             if not name:
                 continue
-            definition = " " + str(row.get("text") or "").strip().rstrip(";")
-            columns = [
-                {"name": c[0], "comment": c[7]}
-                for c in self._exec(q.GET_COLUMNS, {"schema": schema, "table": name})
-            ]
+            columns = self._object_columns(schema, name)
             matviews.append(
                 {
                     "schema": schema,
@@ -457,7 +602,9 @@ class SnowflakeAdapter(DatabaseAdapter):
                     "tablespace": None,
                     "data_status": "",
                     "comment": row.get("comment"),
-                    "definition": definition,
+                    "definition": self._view_definition(
+                        schema, name, str(row.get("text") or ""), columns, "materialized view"
+                    ),
                     "columns": columns,
                 }
             )
@@ -472,11 +619,14 @@ class SnowflakeAdapter(DatabaseAdapter):
         ddl_re_start = re.compile(r"start\s*=\s*(\d+)", re.IGNORECASE)
         ddl_re_incr = re.compile(r"increment\s*=\s*(\d+)", re.IGNORECASE)
         sequences = []
-        for row in self._show("SEQUENCES", f"SCHEMA {self._qident(db)}.{self._qident(schema)}"):
+        for row in self._show(q.SHOW_SEQUENCES, self._schema_scope(db, schema)):
             name = str(row.get("name") or "")
             if not name:
                 continue
-            ddl = self._get_ddl("SEQUENCE", f"{db}.{schema}.{name}")
+            ddl = self._get_ddl(
+                "SEQUENCE",
+                f"{self._ddl_ident(db)}.{self._ddl_ident(schema)}.{self._ddl_ident(name)}",
+            )
             m_start = ddl_re_start.search(ddl)
             m_incr = ddl_re_incr.search(ddl)
             sequences.append(
@@ -504,17 +654,23 @@ class SnowflakeAdapter(DatabaseAdapter):
         SHOW's ``arguments`` column carries the signature —
         ``NAME(TYPE, ...) RETURN TYPE`` for functions, ``NAME(TYPE, ...)``
         for procedures; the parenthesized part becomes ``argument_types``
-        (overload key) and the GET_DDL fq string.
+        (overload key) and the GET_DDL fq string. Built-in routines
+        (``is_builtin = 'Y'``, no schema of their own) are skipped: GET_DDL
+        on them fails «does not exist or not authorized».
         """
         routines = []
-        for row in self._show(show_command, f"SCHEMA {self._qident(db)}.{self._qident(schema)}"):
+        skipped_builtin = 0
+        for row in self._show(show_command, self._schema_scope(db, schema)):
             name = str(row.get("name") or "")
-            args_sig = str(row.get("arguments") or "")
             if not name:
                 continue
-            m = re.match(rf"^{re.escape(name)}\s*\((.*)\)", args_sig, re.IGNORECASE | re.DOTALL)
-            arg_types = m.group(1).strip() if m else ""
-            fq = f"{db}.{schema}.{name}({arg_types})" if arg_types else f"{db}.{schema}.{name}"
+            if str(row.get("is_builtin") or "").strip().upper() == "Y":
+                skipped_builtin += 1
+                continue
+            arg_types = parse_routine_signature(str(row.get("arguments") or ""))
+            fq = (
+                f"{self._ddl_ident(db)}.{self._ddl_ident(schema)}.{self._ddl_ident(name)}({arg_types})"
+            )
             definition = self._get_ddl(ddl_kind, fq)
             routines.append(
                 {
@@ -525,6 +681,8 @@ class SnowflakeAdapter(DatabaseAdapter):
                     "comment": row.get("description") or row.get("comment"),
                 }
             )
+        if skipped_builtin:
+            logger.info(f"Snowflake RE: схема {schema} — в {show_command} пропущено встроенных: {skipped_builtin}")
         return routines
 
     # ------------------------------------------------------------------ #
@@ -539,10 +697,22 @@ class SnowflakeAdapter(DatabaseAdapter):
         timeout_s: int = 60,
         readonly: bool = True,
     ) -> QueryResult:
-        """Execute one statement; no read-only backstop (see ClassVars)."""
+        """Execute one read-only statement; no read-only backstop (see ClassVars).
+
+        The statement is classified here, not only by the caller: anything
+        but a single read-only statement is refused before the driver is
+        called (task 20261209_001, decision 18).
+        """
         import time
 
         self._require_connection()
+        verdict = classify_script(sql, dialect=_DIALECT)
+        if len(verdict.statements) != 1:
+            raise DatabaseError(
+                f"Snowflake run_query: ровно один стейтмент (получено {len(verdict.statements)})"
+            )
+        if not verdict.is_read_only:
+            raise DatabaseError(f"Snowflake run_query: только read-only SQL. Отказано: {verdict.summary()}")
         start = time.monotonic()
         cur = self._conn.cursor()
         try:
@@ -552,7 +722,7 @@ class SnowflakeAdapter(DatabaseAdapter):
         except Exception as e:
             raise DatabaseError(f"Snowflake query failed: {e}") from e
         truncated = len(rows_raw) > max_rows
-        rows = [dict(zip(columns, (_json_safe(v) for v in row))) for row in rows_raw[:max_rows]]
+        rows = [dict(zip(columns, (_json_safe(v) for v in row), strict=False)) for row in rows_raw[:max_rows]]
         notices = (
             ["Snowflake: read-only backstop отсутствует (нет RO-транзакций)"]
             if readonly
