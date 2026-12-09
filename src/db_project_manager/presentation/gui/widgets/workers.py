@@ -14,6 +14,7 @@ from PySide6.QtCore import QObject, QRunnable, Signal
 from db_project_manager.application.reverse_engineer import (
     ReverseEngineerError,
     build_default_service,
+    fetch_schema_names,
 )
 from db_project_manager.domain.connection import ConnectionConfig
 from db_project_manager.infrastructure.deploy.canonical_ddl import DEFAULT_SERVICE_SCHEMA
@@ -58,6 +59,28 @@ class ReverseEngineerWorker(QRunnable):
         except Exception as e:  # noqa: BLE001
             self.signals.error.emit(f"Непредвиденная ошибка: {e}")
             self.signals.finished.emit(None)
+
+
+class SchemaListWorker(QRunnable):
+    """Load the connection's schema names (GUI «Выбрать…») off the UI thread."""
+
+    class Signals(QObject):
+        loaded = Signal(object)  # list[str]
+        error = Signal(str)
+
+    def __init__(self, conn_cfg: ConnectionConfig, adapter_factory=None) -> None:
+        super().__init__()
+        self.conn_cfg = conn_cfg
+        self._adapter_factory = adapter_factory
+        self.signals = SchemaListWorker.Signals()
+
+    def run(self) -> None:
+        try:
+            names = fetch_schema_names(self.conn_cfg, adapter_factory=self._adapter_factory)
+        except Exception as e:  # noqa: BLE001 — any failure is shown in the picker
+            self.signals.error.emit(str(e))
+            return
+        self.signals.loaded.emit(names)
 
 
 class GraphBuildWorker(QRunnable):

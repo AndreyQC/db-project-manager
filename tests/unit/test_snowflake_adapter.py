@@ -686,6 +686,11 @@ def test_without_filter_reads_every_schema() -> None:
     assert [s["name"] for s in structure["schemas"]] == ["CORE", "OTHER_A"]
 
 
+def test_list_schema_names_excludes_information_schema() -> None:
+    """The GUI «Выбрать…» picker reads the same allowlisted statements."""
+    assert _fixture_adapter().list_schema_names() == ["CORE"]
+
+
 def test_invalid_schema_name_is_quoted_not_read_as_sql() -> None:
     """Server-sourced names are escaped, not refused (decision 13)."""
     scope = f'SCHEMA "ANALYTICS".{SnowflakeAdapter._qident('bad"; drop')}'

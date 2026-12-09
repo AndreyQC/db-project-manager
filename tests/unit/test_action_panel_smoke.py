@@ -384,3 +384,30 @@ def test_reverse_engineer_dialog_roundtrips_schemas(qapp, tmp_path):
         ConnectionStore(tmp_path), ReverseEngineerSettings(connection="qr", schemas="A, B*")
     )
     assert dlg.settings().schemas == "A, B*"
+
+
+# --- 20261209_001 S4a: schema picker dialog -------------------------------
+
+
+def test_schema_picker_checks_initial_patterns(qapp):
+    from db_project_manager.presentation.gui.actions.dialogs import SchemaPickerDialog
+
+    dlg = SchemaPickerDialog(None, "cor*", names=["CORE", "OTHER"])
+    assert dlg.selected_text() == "CORE"
+
+
+def test_schema_picker_empty_initial_selects_nothing(qapp):
+    """Empty selection = all schemas (the action dialog receives an empty field)."""
+    from db_project_manager.presentation.gui.actions.dialogs import SchemaPickerDialog
+
+    dlg = SchemaPickerDialog(None, "", names=["CORE", "OTHER"])
+    assert dlg.selected_text() == ""
+
+
+def test_schema_picker_search_filters_items(qapp):
+    from db_project_manager.presentation.gui.actions.dialogs import SchemaPickerDialog
+
+    dlg = SchemaPickerDialog(None, "", names=["CORE", "OTHER"])
+    dlg._search.setText("oth")
+    assert dlg._list.item(0).isHidden()
+    assert not dlg._list.item(1).isHidden()
