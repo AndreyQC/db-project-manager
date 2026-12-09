@@ -7,8 +7,10 @@ on OK (gui_settings.json).
 
 from __future__ import annotations
 
+from fnmatch import fnmatchcase
 from pathlib import Path
 
+from PySide6.QtCore import Qt, QThreadPool
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -19,11 +21,16 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
     QPushButton,
+    QVBoxLayout,
     QWidget,
 )
 
 from db_project_manager.infrastructure.config.connection_store import ConnectionStore
+from db_project_manager.infrastructure.database.snowflake.schema_filter import parse_schema_filter
 
 from db_project_manager.presentation.gui.actions.models import (
     EXPORT_FORMATS,
@@ -125,6 +132,124 @@ class BaseActionDialog(QDialog):
         raise NotImplementedError
 
 
+class SchemaPickerDialog(QDialog):
+    """Checklist of the connection's schemas with a search filter.
+
+    The list is read from the connection in a background thread (task
+    20261209_001, S4a): the connection may open a browser login for Snowflake
+    SSO, so the dialog opens immediately and fills in when the names arrive.
+    Pass ``names`` to skip the load (tests, callers that already have them).
+
+    Nothing checked → an empty selection text, which the action dialog reads
+    as "all schemas".
+    """
+
+    def __init__(
+        self,
+        conn_cfg,  # noqa: ANN001 — ConnectionConfig or None with ``names``
+        initial: str = "",
+        parent: QWidget | None = None,
+        *,
+        names: list[str] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Выбор схем")
+        self.setMinimumSize(420, 460)
+        self._initial = initial
+        self._worker = None
+
+        layout = QVBoxLayout(self)
+        self._status = QLabel(
+            "Список читается с подключения: при необходимости откроется браузер "
+            "для входа в Snowflake."
+        )
+        self._status.setWordWrap(True)
+        layout.addWidget(self._status)
+
+        self._search = QLineEdit()
+        self._search.setPlaceholderText("Поиск по имени…")
+        self._search.textChanged.connect(self._apply_filter)
+        layout.addWidget(self._search)
+
+        self._list = QListWidget()
+        layout.addWidget(self._list)
+
+        toggle_row = QHBoxLayout()
+        all_btn = QPushButton("Все")
+        all_btn.clicked.connect(lambda: self._set_all(True))
+        none_btn = QPushButton("Ничего")
+        none_btn.clicked.connect(lambda: self._set_all(False))
+        toggle_row.addWidget(all_btn)
+        toggle_row.addWidget(none_btn)
+        toggle_row.addStretch()
+        layout.addLayout(toggle_row)
+
+        self._buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self._buttons.accepted.connect(self.accept)
+        self._buttons.rejected.connect(self.reject)
+        layout.addWidget(self._buttons)
+
+        if names is not None:
+            self._populate(names)
+        else:
+            self._start_loading(conn_cfg)
+
+    # --- loading ---
+
+    def _start_loading(self, conn_cfg) -> None:  # noqa: ANN001
+        from db_project_manager.presentation.gui.widgets.workers import SchemaListWorker
+
+        self._status.setText("Загрузка списка схем…")
+        worker = SchemaListWorker(conn_cfg)
+        worker.signals.loaded.connect(self._on_loaded)
+        worker.signals.error.connect(self._on_error)
+        self._worker = worker  # keep alive until the thread finishes
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_loaded(self, names: object) -> None:
+        self._populate(list(names or []))
+        self._status.setText(
+            f"Схем в базе: {self._list.count()}. Ничего не отмечено — будут выгружены все схемы."
+        )
+
+    def _on_error(self, message: str) -> None:
+        self._status.setText(f"Не удалось загрузить список схем: {message}")
+        self._buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+
+    # --- list ---
+
+    def _populate(self, names: list[str]) -> None:
+        patterns = [p.upper() for p in (parse_schema_filter(self._initial) or ())]
+        for name in names:
+            item = QListWidgetItem(name)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            checked = bool(patterns) and any(fnmatchcase(name.upper(), p) for p in patterns)
+            item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+            self._list.addItem(item)
+
+    def _apply_filter(self, text: str) -> None:
+        needle = text.strip().upper()
+        for i in range(self._list.count()):
+            item = self._list.item(i)
+            item.setHidden(needle not in item.text().upper())
+
+    def _set_all(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for i in range(self._list.count()):
+            self._list.item(i).setCheckState(state)
+
+    def selected_text(self) -> str:
+        """Comma-separated checked names; empty when nothing is checked."""
+        names = []
+        for i in range(self._list.count()):
+            item = self._list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                names.append(item.text())
+        return ", ".join(names)
+
+
 class ReverseEngineerDialog(BaseActionDialog):
     """Settings for 'Создать проект базы по подключению'."""
 
@@ -135,6 +260,7 @@ class ReverseEngineerDialog(BaseActionDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__("Создать проект базы по подключению — настройки", parent)
+        self._store = store
         self._connection = self._connections_combo(store, settings.connection)
         self._form.addRow("Подключение:", self._connection)
         self._output_dir = self._dir_row(settings.output_dir, "Каталог вывода:")
@@ -144,7 +270,12 @@ class ReverseEngineerDialog(BaseActionDialog):
             "Ограничить выгрузку схемами базы (без учёта регистра). "
             "Сейчас поддерживает Snowflake; для остальных СУБД — отказ до подключения."
         )
-        self._form.addRow("Схемы:", self._schemas)
+        schemas_row = QHBoxLayout()
+        schemas_row.addWidget(self._schemas, stretch=1)
+        pick_btn = QPushButton("Выбрать…")
+        pick_btn.clicked.connect(self._on_pick_schemas)
+        schemas_row.addWidget(pick_btn)
+        self._form.addRow("Схемы:", schemas_row)
         self._add_buttons()
 
     def settings(self) -> ReverseEngineerSettings:
@@ -153,6 +284,21 @@ class ReverseEngineerDialog(BaseActionDialog):
             output_dir=self._output_dir.text().strip(),
             schemas=self._schemas.text().strip(),
         )
+
+    def _on_pick_schemas(self) -> None:
+        """Open the schema checklist for the selected connection (S4a)."""
+        name = self._connection.currentText()
+        if not name:
+            QMessageBox.warning(self, "Выбор схем", "Сначала выберите подключение.")
+            return
+        try:
+            cfg = self._store.load_by_name(name)
+        except Exception as e:  # noqa: BLE001 — any read failure is user-facing here
+            QMessageBox.warning(self, "Выбор схем", f"Не удалось прочитать подключение: {e}")
+            return
+        dialog = SchemaPickerDialog(cfg, self._schemas.text().strip(), self)
+        if dialog.exec():
+            self._schemas.setText(dialog.selected_text())
 
 
 class DeployValidateDialog(BaseActionDialog):

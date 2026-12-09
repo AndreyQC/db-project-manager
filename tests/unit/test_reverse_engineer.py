@@ -11,6 +11,7 @@ import pytest
 from db_project_manager.application.reverse_engineer import (
     ReverseEngineerError,
     ReverseEngineerService,
+    fetch_schema_names,
 )
 from db_project_manager.domain.connection import ConnectionConfig
 from db_project_manager.domain.query import ExplainResult, QueryResult
@@ -403,3 +404,41 @@ def test_read_only_connection_allows_reverse_engineer(tmp_path) -> None:
     out = service.run(_cfg().model_copy(update={"read_only": True}), tmp_path)
 
     assert (out / "dbpm.manifest.json").is_file()
+
+
+# --- symbol: GUI «Выбрать…» schema picker loader ---------------------------
+
+
+class _SchemaListAdapter(_RecordingAdapter):
+    """RecordingAdapter with a fixed schema list."""
+
+    def __init__(self, names: list[str]) -> None:
+        super().__init__()
+        self._names = names
+
+    def list_schema_names(self) -> list[str]:
+        return self._names
+
+
+def test_fetch_schema_names_reads_and_disconnects() -> None:
+    adapter = _SchemaListAdapter(["B", "A"])
+
+    names = fetch_schema_names(_cfg(), adapter_factory=lambda _cfg: adapter)
+
+    assert names == ["B", "A"]
+    assert adapter.connected and adapter.disconnected
+
+
+def test_fetch_schema_names_unsupported_engine() -> None:
+    adapter = FakeAdapter()  # no supports_schema_filter
+    with pytest.raises(ReverseEngineerError, match="фильтром схем"):
+        fetch_schema_names(_cfg(), adapter_factory=lambda _cfg: adapter)
+    assert not adapter.connected
+
+
+def test_fetch_schema_names_wraps_connect_error_and_disconnects() -> None:
+    adapter = _SchemaListAdapter([])
+    adapter._fail = True
+    with pytest.raises(ReverseEngineerError, match="connection refused"):
+        fetch_schema_names(_cfg(), adapter_factory=lambda _cfg: adapter)
+    assert adapter.disconnected

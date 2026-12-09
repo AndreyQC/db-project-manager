@@ -261,6 +261,38 @@ class ReverseEngineerService:
             progress(message, current, total)
 
 
+def fetch_schema_names(
+    conn_cfg: ConnectionConfig,
+    adapter_factory: Callable[[ConnectionConfig], DatabaseAdapter] | None = None,
+) -> list[str]:
+    """Schema names of the connection for the GUI «Выбрать…» picker (read-only).
+
+    Uses the adapter's ``supports_schema_filter`` capability and its
+    ``list_schema_names()``; engines without the filter get a clear error
+    instead of a silent empty list. Connects and disconnects around the read.
+
+    Args:
+        conn_cfg: Connection to read the schema list from.
+        adapter_factory: Adapter constructor (defaults to the registry).
+    """
+    adapter = (adapter_factory or get_adapter)(conn_cfg)
+    if not getattr(adapter, "supports_schema_filter", False):
+        raise ReverseEngineerError(
+            f"Список схем доступен только для подключений с фильтром схем "
+            f"(сейчас — Snowflake); тип {conn_cfg.type!r}."
+        )
+    try:
+        adapter.connect(conn_cfg)
+        lister = getattr(adapter, "list_schema_names", None)
+        if lister is None:
+            raise ReverseEngineerError("Адаптер не умеет перечислять схемы.")
+        return list(lister())
+    except DatabaseError as e:
+        raise ReverseEngineerError(str(e)) from e
+    finally:
+        adapter.disconnect()
+
+
 def build_default_service() -> ReverseEngineerService:
     """Convenience constructor for CLI/GUI — wires the default qualify-refs step."""
     # Local import to avoid a cycle (qualify_refs_service imports graph_service).

@@ -299,6 +299,25 @@ class SnowflakeAdapter(DatabaseAdapter):
             "database": {"properties": {}, "settings": []},
         }
 
+    def list_schema_names(self) -> list[str]:
+        """User schema names of the session database (read-only).
+
+        Backs the GUI «Выбрать…» picker of the schema filter; the same
+        allowlisted statements as reverse engineering (CURRENT_DATABASE +
+        SHOW SCHEMAS), INFORMATION_SCHEMA excluded.
+        """
+        self._require_connection()
+        rows = self._exec(q.CURRENT_DATABASE)
+        db = str(rows[0][0] or "").strip() if rows else ""
+        if not db:
+            raise DatabaseError("Snowflake: CURRENT_DATABASE() вернул пустое имя базы")
+        names = []
+        for row in self._show(q.SHOW_SCHEMAS, f"DATABASE {self._qident(db)}"):
+            name = str(row.get("name") or "")
+            if name and name.upper() not in self._SYSTEM_SCHEMAS:
+                names.append(name)
+        return names
+
     def _get_schema_structure(self, db: str, schema: str, comment: Any) -> dict[str, Any]:
         return {
             "name": schema,
