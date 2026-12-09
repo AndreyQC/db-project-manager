@@ -28,6 +28,7 @@
 | `5552618` | «Выбрать…» — список схем подключения в фоновом потоке (`SchemaPickerDialog`, `SchemaListWorker`, `list_schema_names`) |
 | `a101fae` | Ограничения через `SHOW PRIMARY / IMPORTED / UNIQUE KEYS` вместо `INFORMATION_SCHEMA.KEY_COLUMN_USAGE` (live-находка 002003); составные ключи; один проход на схему |
 | `374e478` | `GET_DDL(..., TRUE)` — процедуры/функции в кодовой базе с полным именем (по умолчанию Snowflake отдаёт имя без схемы) |
+| `3b1e42c` | GUI: детальный прогресс чтения структуры — строка «прочитано N объектов» в логе статуса и бегущая (indeterminate) полоса; канал `detail` в сервисе и worker, необязательный `set_structure_progress` у Snowflake-адаптера |
 
 ## Live-прогоны
 
@@ -41,14 +42,16 @@
 | CLI | `CDS_DWH` | 451 таблица | SELECT 452, SHOW 10, прочих 0 |
 | CLI | `CIS_DMT_EMI`, `CIS_DMT_IRS`, `CIS_DSP_PER` | 51+20 таблиц, 8+266 view | SELECT 374, SHOW 28, прочих 0 |
 | CLI (точечно) | `CIS_DMT_PER` — только процедуры | 30 пользовательских процедур (перегрузка `SP_BUILD_WD_REP_SF` — 2 файла) | 30 GET_DDL через адаптер, 6,6 с; 30 файлов, все `CREATE` со схемой |
+| GUI (`db-pm-gui`) | `CIS_DMT_PER` (полный прогон) | 697 таблиц, 277 view, 30 процедур | Завершён за ~20 минут: 1005 файлов, процедуры со схемой, двойных `CREATE` нет |
 
-Итоговое дерево `C:/temp/db-pm-output/2026-12-09/DEV_CIS`: **832 файла, 522
-таблицы, 274 view**, 4 схемы + `__deploy`; двойных `CREATE VIEW` — 0;
-`graph build` — 832 вершины, 183 ребра; `graph validate` — циклов и висячих
-ссылок нет. Таблицы: 451 PK, 10 852 `DEFAULT`, комментарии колонок и таблиц
-на месте; составной PK из 7 колонок — в порядке `key_sequence`. Манифест:
-`db_type=snowflake`, `database=DEV_CIS`, `source_version` — calver (в БД нет
-`__deploy`).
+Итоговое дерево `C:/temp/db-pm-output/2026-12-09/DEV_CIS`: **1837 файлов,
+1219 таблиц, 551 view, 30 процедур**, 5 схем + `__deploy`; двойных `CREATE VIEW`
+— 0; `graph build` — 1837 вершин, 1716 рёбер; `graph validate` — циклов и
+висячих ссылок нет. Таблицы: 451 PK в `CDS_DWH`, 10 852 `DEFAULT`, комментарии
+колонок и таблиц на месте; составной PK из 7 колонок — в порядке
+`key_sequence`. Процедуры `CIS_DMT_PER`: 30 файлов, в каждом один `CREATE`,
+все имена со схемой. Манифест: `db_type=snowflake`, `database=DEV_CIS`,
+`generated_at` — 13:31:47 локального времени.
 
 ## Находки живого прогона
 
@@ -108,7 +111,7 @@
 
 ## Проверки
 
-- `uv run --no-sync pytest` — **1459 passed, 14 skipped, 45 deselected**
+- `uv run --no-sync pytest` — **1462 passed, 14 skipped, 45 deselected**
   (строкa итогов; код выхода pytest на машине автора ненадёжен); ruff чисто.
 - `db-pm reverse-engineer --help` — ключ `--schemas` виден.
 - Живые прогоны — только чтение; `deploy …` не запускались.
