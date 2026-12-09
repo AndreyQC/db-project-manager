@@ -153,3 +153,7 @@ reports/
 # Portable bundle (build artifact, ~70MB)
 dbpm-portable/
 dbpm-portable.zip
+
+# Generated run artifacts (reverse-engineer codebases, delta/plan/safety reports).
+# Never commit: they may contain database structures and SQL of live projects.
+output/
