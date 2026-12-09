@@ -475,6 +475,23 @@ def _core_show() -> dict:
         ("PROCEDURES", SCHEMA_SCOPE): [
             {"name": "SP_RUN", "arguments": "SP_RUN(NUMBER)", "description": None}
         ],
+        # Constraints come from SHOW ... KEYS (KEY_COLUMN_USAGE is not
+        # readable with every role — live finding 2026-12-09).
+        ("PRIMARY KEYS", SCHEMA_SCOPE): [
+            {"table_name": "ORDERS", "constraint_name": "PK_ORDERS", "column_name": "ID", "key_sequence": "1"},
+        ],
+        ("UNIQUE KEYS", SCHEMA_SCOPE): [],
+        ("IMPORTED KEYS", SCHEMA_SCOPE): [
+            {
+                "fk_table_name": "ORDERS",
+                "fk_name": "FK_ORDERS",
+                "fk_column_name": "CUST_ID",
+                "key_sequence": "1",
+                "pk_schema_name": "CORE",
+                "pk_table_name": "CUSTOMERS",
+                "pk_column_name": "ID",
+            },
+        ],
     }
 
 
@@ -496,7 +513,6 @@ def _core_ddl() -> dict:
 
 def _core_exec_rows() -> dict:
     columns_key = sf_q.GET_COLUMNS.strip()
-    constraints_key = sf_q.GET_CONSTRAINTS.strip()
     return {
         (columns_key, (("schema", "CORE"), ("table", "ORDERS"))): [
             ("ID", "NUMBER", "NO", None, None, 38, 0, "идентификатор"),
@@ -507,10 +523,6 @@ def _core_exec_rows() -> dict:
             ("ID", "NUMBER", "YES", None, None, 38, 0, None),
         ],
         (columns_key, (("schema", "CORE"), ("table", "MV_DAILY"))): [],
-        (constraints_key, (("schema", "CORE"), ("table", "ORDERS"))): [
-            ("PK_ORDERS", "PRIMARY KEY", "ORDERS", "ID", None, None, None, None),
-            ("FK_ORDERS", "FOREIGN KEY", "ORDERS", "CUST_ID", "PK_CUST", "CORE", "CUSTOMERS", "ID"),
-        ],
     }
 
 
@@ -608,6 +620,9 @@ def test_view_declared_columns_mismatch_is_error() -> None:
         ("SEQUENCES", SCHEMA_SCOPE): [],
         ("USER FUNCTIONS", SCHEMA_SCOPE): [],
         ("PROCEDURES", SCHEMA_SCOPE): [],
+        ("PRIMARY KEYS", SCHEMA_SCOPE): [],
+        ("UNIQUE KEYS", SCHEMA_SCOPE): [],
+        ("IMPORTED KEYS", SCHEMA_SCOPE): [],
     }
     exec_rows = {
         (sf_q.CURRENT_DATABASE, ()): [(CORE,)],
@@ -617,6 +632,56 @@ def test_view_declared_columns_mismatch_is_error() -> None:
     }
     with pytest.raises(DatabaseError, match="список колонок"):
         _FixtureSnowflake(show, {}, exec_rows).get_database_structure()
+
+
+def test_composite_foreign_key_keeps_all_columns() -> None:
+    """SHOW returns one row per column; both sides of the FK keep their order."""
+    show = {
+        ("SCHEMAS", DB_SCOPE): [{"name": "CORE", "comment": None}],
+        ("TABLES", SCHEMA_SCOPE): [{"name": "T", "kind": "TABLE", "comment": None}],
+        ("VIEWS", SCHEMA_SCOPE): [],
+        ("MATERIALIZED VIEWS", SCHEMA_SCOPE): [],
+        ("SEQUENCES", SCHEMA_SCOPE): [],
+        ("USER FUNCTIONS", SCHEMA_SCOPE): [],
+        ("PROCEDURES", SCHEMA_SCOPE): [],
+        ("PRIMARY KEYS", SCHEMA_SCOPE): [
+            {"table_name": "T", "constraint_name": "PK_T", "column_name": "B", "key_sequence": "2"},
+            {"table_name": "T", "constraint_name": "PK_T", "column_name": "A", "key_sequence": "1"},
+        ],
+        ("UNIQUE KEYS", SCHEMA_SCOPE): [],
+        ("IMPORTED KEYS", SCHEMA_SCOPE): [
+            {
+                "fk_table_name": "T",
+                "fk_name": "FK_T",
+                "fk_column_name": "A",
+                "key_sequence": "1",
+                "pk_schema_name": "CORE",
+                "pk_table_name": "R",
+                "pk_column_name": "X",
+            },
+            {
+                "fk_table_name": "T",
+                "fk_name": "FK_T",
+                "fk_column_name": "B",
+                "key_sequence": "2",
+                "pk_schema_name": "CORE",
+                "pk_table_name": "R",
+                "pk_column_name": "Y",
+            },
+        ],
+    }
+    exec_rows = {
+        (sf_q.CURRENT_DATABASE, ()): [(CORE,)],
+        (sf_q.GET_COLUMNS.strip(), (("schema", "CORE"), ("table", "T"))): [
+            ("A", "NUMBER", "NO", None, None, 38, 0, None),
+            ("B", "NUMBER", "NO", None, None, 38, 0, None),
+        ],
+    }
+    structure = _FixtureSnowflake(show, {}, exec_rows).get_database_structure()
+    constraints = {c["name"]: c for c in structure["schemas"][0]["tables"][0]["constraints"]}
+    assert constraints["PK_T"]["definition"] == "PRIMARY KEY (A, B)"
+    assert constraints["FK_T"]["definition"] == "FOREIGN KEY (A, B) REFERENCES CORE.R (X, Y)"
+    assert constraints["FK_T"]["referenced_column_name"] == "X"
 
 
 # --- schema filter (20261209_001, decisions 10-12) ------------------------
@@ -702,6 +767,9 @@ def test_invalid_schema_name_is_quoted_not_read_as_sql() -> None:
         (sf_q.SHOW_SEQUENCES, scope): [],
         (sf_q.SHOW_FUNCTIONS, scope): [],
         (sf_q.SHOW_PROCEDURES, scope): [],
+        (sf_q.SHOW_PRIMARY_KEYS, scope): [],
+        (sf_q.SHOW_UNIQUE_KEYS, scope): [],
+        (sf_q.SHOW_IMPORTED_KEYS, scope): [],
     }
     exec_rows = {(sf_q.CURRENT_DATABASE, ()): [(CORE,)]}
     structure = _FixtureSnowflake(show, {}, exec_rows).get_database_structure()
