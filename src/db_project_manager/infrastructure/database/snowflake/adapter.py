@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Callable
 from typing import Any, ClassVar
 
 from loguru import logger
@@ -193,6 +194,19 @@ class SnowflakeAdapter(DatabaseAdapter):
         self._cfg: ConnectionConfig | None = None
         #: Sent statements per first keyword — the read-only evidence line.
         self._stmt_counts: Counter[str] = Counter()
+        #: Optional per-object progress of get_database_structure (GUI status).
+        self._structure_progress: Callable[[str], None] | None = None
+        self._objects_seen = 0
+        self._progress_schema = ""
+
+    def set_structure_progress(self, callback: Callable[[str], None] | None) -> None:
+        """Report progress while reading the structure (message per N objects).
+
+        Optional surface: ``ReverseEngineerService`` sets it when the caller
+        (GUI) wants per-object feedback; the base ``DatabaseAdapter`` contract
+        is unchanged.
+        """
+        self._structure_progress = callback
 
     # ------------------------------------------------------------------ #
     # connection lifecycle
@@ -275,6 +289,7 @@ class SnowflakeAdapter(DatabaseAdapter):
         """
         self._require_connection()
         before = self._stmt_counts.copy()
+        self._objects_seen = 0
         db_rows = self._exec(q.CURRENT_DATABASE)
         db = str(db_rows[0][0] or "").strip() if db_rows else ""
         if not db:
@@ -323,6 +338,7 @@ class SnowflakeAdapter(DatabaseAdapter):
 
     def _get_schema_structure(self, db: str, schema: str, comment: Any) -> dict[str, Any]:
         # Constraints are a per-schema SHOW pass, not a query per table.
+        self._progress_schema = schema
         constraints = self._get_constraints(db, schema)
         return {
             "name": schema,
@@ -502,6 +518,7 @@ class SnowflakeAdapter(DatabaseAdapter):
                     "identity_generation": None,
                 }
             )
+        self._tick(name)
         return {
             "schema": schema,
             "name": name,
@@ -658,6 +675,7 @@ class SnowflakeAdapter(DatabaseAdapter):
                     "columns": columns,
                 }
             )
+            self._tick(name)
         return views
 
     def _get_matviews(self, db: str, schema: str) -> list[dict[str, Any]]:
@@ -682,6 +700,7 @@ class SnowflakeAdapter(DatabaseAdapter):
                     "columns": columns,
                 }
             )
+            self._tick(name)
         return matviews
 
     def _get_sequences(self, db: str, schema: str) -> list[dict[str, Any]]:
@@ -720,6 +739,7 @@ class SnowflakeAdapter(DatabaseAdapter):
                     "last_value": None,
                 }
             )
+            self._tick(name)
         return sequences
 
     def _get_routines(self, db: str, schema: str, show_command: str, ddl_kind: str) -> list[dict[str, Any]]:
@@ -755,9 +775,21 @@ class SnowflakeAdapter(DatabaseAdapter):
                     "comment": row.get("description") or row.get("comment"),
                 }
             )
+            self._tick(name)
         if skipped_builtin:
             logger.info(f"Snowflake RE: схема {schema} — в {show_command} пропущено встроенных: {skipped_builtin}")
         return routines
+
+    #: How many objects are read between progress messages (GUI status line).
+    _PROGRESS_EVERY: ClassVar[int] = 10
+
+    def _tick(self, name: str) -> None:
+        """Count one read object and report progress every _PROGRESS_EVERY."""
+        self._objects_seen += 1
+        if self._structure_progress is not None and self._objects_seen % self._PROGRESS_EVERY == 0:
+            self._structure_progress(
+                f"Snowflake: {self._progress_schema} — прочитано {self._objects_seen} объектов ({name})"
+            )
 
     # ------------------------------------------------------------------ #
     # Phase 19: MCP query surface

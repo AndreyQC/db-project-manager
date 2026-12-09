@@ -442,3 +442,25 @@ def test_fetch_schema_names_wraps_connect_error_and_disconnects() -> None:
     with pytest.raises(ReverseEngineerError, match="connection refused"):
         fetch_schema_names(_cfg(), adapter_factory=lambda _cfg: adapter)
     assert adapter.disconnected
+
+
+def test_detail_callback_reaches_adapter(tmp_path) -> None:
+    """The service wires the GUI detail callback into the adapter's reporter."""
+
+    class _DetailAdapter(_RecordingAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.progress_callback = None
+
+        def set_structure_progress(self, callback) -> None:
+            self.progress_callback = callback
+
+    adapter = _DetailAdapter()
+    service = ReverseEngineerService(adapter_factory=lambda _cfg: adapter)
+    seen: list[str] = []
+
+    service.run(_cfg(), tmp_path, detail=seen.append)
+
+    assert adapter.progress_callback is not None
+    adapter.progress_callback("Snowflake: CORE — прочитано 10 объектов")
+    assert seen == ["Snowflake: CORE — прочитано 10 объектов"]

@@ -411,3 +411,18 @@ def test_schema_picker_search_filters_items(qapp):
     dlg._search.setText("oth")
     assert dlg._list.item(0).isHidden()
     assert not dlg._list.item(1).isHidden()
+
+
+def test_detail_switches_progress_bar_to_busy(qapp, tmp_path, monkeypatch):
+    """Per-object detail: log line + indeterminate (busy) bar (20261209_001)."""
+    from db_project_manager.presentation.gui.main_window import MainWindow
+
+    monkeypatch.chdir(tmp_path)
+    window = MainWindow(cfg=CFG())
+    window.progress_bar.setRange(0, 5)
+    window.progress_bar.setValue(1)
+
+    window._on_detail("Snowflake: CIS_DMT_PER — прочитано 10 объектов")
+
+    assert window.progress_bar.maximum() == 0  # busy animation
+    assert "прочитано 10" in window.status_edit.toPlainText()

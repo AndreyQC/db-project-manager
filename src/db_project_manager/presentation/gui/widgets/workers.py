@@ -24,6 +24,7 @@ from db_project_manager.infrastructure.files.run_naming import create_run_dir
 class WorkerSignals(QObject):
     progress = Signal(str, int, int)  # message, current, total
     status = Signal(str)
+    detail = Signal(str)  # fine-grained progress (one line per N objects)
     error = Signal(str)
     finished = Signal(object)  # result (Path) or None on error
 
@@ -49,7 +50,11 @@ class ReverseEngineerWorker(QRunnable):
 
         try:
             result = service.run(
-                self.conn_cfg, self.output_dir, progress=progress, schemas=self.schemas or None
+                self.conn_cfg,
+                self.output_dir,
+                progress=progress,
+                schemas=self.schemas or None,
+                detail=self.signals.detail.emit,
             )
             self.signals.status.emit(f"Готово: {result}")
             self.signals.finished.emit(result)

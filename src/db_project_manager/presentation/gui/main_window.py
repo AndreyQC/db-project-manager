@@ -264,6 +264,7 @@ class MainWindow(QMainWindow):
         self._append_status(f"Запуск: {spec.title}")
 
         worker.signals.progress.connect(self._on_progress)
+        worker.signals.detail.connect(self._on_detail)
         worker.signals.status.connect(self._append_status)
         worker.signals.error.connect(self._on_error)
         # No lambda/partial here: PySide6 holds only a weak ref to such
@@ -500,6 +501,16 @@ class MainWindow(QMainWindow):
     def _on_progress(self, message: str, current: int, total: int) -> None:
         self.progress_bar.setRange(0, total)
         self.progress_bar.setValue(current)
+
+    def _on_detail(self, message: str) -> None:
+        """Fine-grained progress (one line per N objects) while reading structure.
+
+        The stage-based bar cannot show objects, so it switches to the busy
+        (indeterminate) animation until the next stage message restores it.
+        """
+        self.status_edit.append(message)
+        if self.progress_bar.maximum() != 0:
+            self.progress_bar.setRange(0, 0)
 
     def _on_error(self, message: str) -> None:
         self._append_status(f"ОШИБКА: {message}")
