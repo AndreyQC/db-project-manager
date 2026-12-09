@@ -67,6 +67,7 @@ class ReverseEngineerService:
         output_dir: str | Path,
         progress: ProgressCallback | None = None,
         schemas: str | None = None,
+        detail: Callable[[str], None] | None = None,
     ) -> Path:
         """Run reverse engineering and return the generated tree root.
 
@@ -80,9 +81,18 @@ class ReverseEngineerService:
                 only, via ``options.schemas``; the connection file is not
                 touched. Only adapters with ``supports_schema_filter``
                 (Snowflake) accept it — others are refused before connecting.
+            detail: Optional fine-grained progress (one message per N objects)
+                while the structure is read. Passed to adapters that expose
+                ``set_structure_progress`` (Snowflake today); the GUI shows it
+                as a moving status line, the base adapter contract is
+                unchanged.
         """
         output_dir = Path(output_dir)
         adapter = self._adapter_factory(conn_cfg)
+        if detail is not None:
+            setter = getattr(adapter, "set_structure_progress", None)
+            if setter is not None:
+                setter(detail)
         schema_filter = schemas.strip() if isinstance(schemas, str) else schemas
         if schema_filter:
             if not getattr(adapter, "supports_schema_filter", False):

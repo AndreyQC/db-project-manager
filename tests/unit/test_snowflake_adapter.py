@@ -944,3 +944,17 @@ def test_get_ddl_asks_for_fully_qualified_names() -> None:
     adapter._get_ddl("PROCEDURE", "DB.S.P(NUMBER)")
     cur.execute.assert_called_once_with(sf_q.GET_DDL_SQL, {"kind": "PROCEDURE", "fq": "DB.S.P(NUMBER)"})
     assert "GET_DDL(%(kind)s, %(fq)s, TRUE)" in sf_q.GET_DDL_SQL
+
+
+def test_structure_progress_reports_every_n_objects() -> None:
+    """The GUI detail line: a message per N objects, with the schema name."""
+    adapter = _fixture_adapter()
+    adapter._PROGRESS_EVERY = 2
+    messages: list[str] = []
+    adapter.set_structure_progress(messages.append)
+
+    adapter.get_database_structure()
+
+    assert messages
+    assert "прочитано 2" in messages[0]
+    assert all("CORE" in m and "прочитано" in m for m in messages)
