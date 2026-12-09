@@ -125,7 +125,11 @@ class ServiceSchemaInitializer:
           4. For each missing table → render canonical DDL → ``execute_script``
              (each table separately so a partial failure leaves a clear log).
           5. Read back ``adapter.get_schema_version`` for the result.
+
+        A read-only connection is refused before connecting (task 20261209_001).
         """
+        if refusal := conn_cfg.read_only_refusal("deploy init-service-schema"):
+            raise ServiceSchemaInitializerError(refusal)
         self._emit(progress, "Подключение к целевой БД…", 0, 3)
         adapter = self._adapter_factory(conn_cfg)
         try:

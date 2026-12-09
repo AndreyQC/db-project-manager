@@ -166,6 +166,9 @@ class SchemaResetService:
         ``allow_drop_schemas`` flag (before connecting — fast, no I/O) and
         :class:`SchemaResetError` on manifest/db-type/connection problems.
         """
+        # Task 20261209_001: a read-only connection never resets anything.
+        if refusal := target_cfg.read_only_refusal("deploy reset"):
+            raise SchemaResetRejected(refusal)
         codebase_dir = Path(codebase_dir)
         try:
             manifest = read_manifest(codebase_dir)
@@ -236,6 +239,8 @@ class SchemaResetService:
         output_dir.mkdir(parents=True, exist_ok=True)
         if not plan.target.allow_drop_schemas:
             raise SchemaResetRejected("Флаг allow_drop_schemas сброшен между collect и execute.")
+        if refusal := plan.target.read_only_refusal("deploy reset"):
+            raise SchemaResetRejected(refusal)
 
         result = ResetResult(
             target=plan.target.name or plan.target.database,

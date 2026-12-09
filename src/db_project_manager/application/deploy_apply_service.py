@@ -182,7 +182,11 @@ class DeployApplyService:
         ``None`` = defaults from the codebase's ``dbpm.params.yaml``. The same
         values drive the compare snapshot, the delta plan and the artifacts,
         so the applied SQL matches the plan exactly.
+
+        A read-only connection is refused before any work (task 20261209_001).
         """
+        if refusal := target_cfg.read_only_refusal("deploy apply"):
+            raise DeployError(refusal)
         codebase_dir = Path(codebase_dir)
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)

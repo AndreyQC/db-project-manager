@@ -429,3 +429,23 @@ def test_switching_type_away_from_snowflake_drops_its_options(qapp, tmp_path, tw
 
     assert dlg.result() == QDialog.DialogCode.Accepted
     assert store.load_by_name("sf").options == {}
+
+
+# --- 20261209_001: read-only connection flag ---
+
+
+def test_read_only_flag_saved_and_reloaded(qapp, tmp_path, two_keys) -> None:
+    store = ConnectionStore(tmp_path)
+    dlg = ConnectionDialog(store, crypto_env=ENV_PRIMARY)
+    _fill_required(dlg)
+    dlg.read_only_check.setChecked(True)
+    dlg._on_accept()
+
+    assert store.load_by_name("prod").read_only is True
+    edit = ConnectionDialog(store, name="prod", crypto_env=ENV_PRIMARY)
+    assert edit.read_only_check.isChecked()
+
+
+def test_read_only_defaults_off(qapp) -> None:
+    dlg = ConnectionDialog(ConnectionStore())
+    assert dlg.read_only_check.isChecked() is False

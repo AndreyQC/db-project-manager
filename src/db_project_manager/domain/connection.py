@@ -160,6 +160,30 @@ class ConnectionConfig(BaseModel):
         description="Разрешить destructive-команду deploy reset для этого подключения",
     )
 
+    # Task 20261209_001: a connection may be declared read-only for the tool.
+    # Mutating actions (deploy validate/apply/reset, init-service-schema,
+    # MCP run_script) refuse before connecting. The adapters' own statement
+    # checks stay in force regardless of this flag.
+    read_only: bool = Field(
+        default=False,
+        description="Только чтение: пишущие действия с этим подключением отказывают",
+    )
+
+    def read_only_refusal(self, action: str) -> str | None:
+        """Refusal message for a mutating action on a read-only connection.
+
+        Returns ``None`` when the connection is not read-only, so callers can
+        use ``if refusal := cfg.read_only_refusal("deploy apply"): raise ...``.
+        """
+        if not self.read_only:
+            return None
+        who = self.name or self.database
+        return (
+            f"Подключение '{who}' помечено «Только чтение» (read_only: true): "
+            f"действие «{action}» не выполняется. Снимите флаг в диалоге подключения, "
+            f"если запись действительно нужна."
+        )
+
     # Phase 19 (MCP server): per-connection tool policy. None = block absent,
     # callers resolve defaults via the mcp_settings property.
     mcp: McpSettings | None = Field(
