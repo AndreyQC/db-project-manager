@@ -126,7 +126,7 @@ class BaseActionDialog(QDialog):
 
 
 class ReverseEngineerDialog(BaseActionDialog):
-    """Settings for 'Создать проект базы по подключению PG'."""
+    """Settings for 'Создать проект базы по подключению'."""
 
     def __init__(
         self,
@@ -134,16 +134,24 @@ class ReverseEngineerDialog(BaseActionDialog):
         settings: ReverseEngineerSettings,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__("Создать проект базы по подключению PG — настройки", parent)
+        super().__init__("Создать проект базы по подключению — настройки", parent)
         self._connection = self._connections_combo(store, settings.connection)
         self._form.addRow("Подключение:", self._connection)
         self._output_dir = self._dir_row(settings.output_dir, "Каталог вывода:")
+        self._schemas = QLineEdit(settings.schemas)
+        self._schemas.setPlaceholderText("все схемы; имена и маски * / ? через запятую")
+        self._schemas.setToolTip(
+            "Ограничить выгрузку схемами базы (без учёта регистра). "
+            "Сейчас поддерживает Snowflake; для остальных СУБД — отказ до подключения."
+        )
+        self._form.addRow("Схемы:", self._schemas)
         self._add_buttons()
 
     def settings(self) -> ReverseEngineerSettings:
         return ReverseEngineerSettings(
             connection=self._connection.currentText(),
             output_dir=self._output_dir.text().strip(),
+            schemas=self._schemas.text().strip(),
         )
 
 

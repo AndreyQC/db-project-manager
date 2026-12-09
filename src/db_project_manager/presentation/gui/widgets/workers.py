@@ -30,10 +30,13 @@ class WorkerSignals(QObject):
 class ReverseEngineerWorker(QRunnable):
     """Run reverse engineering off the UI thread."""
 
-    def __init__(self, conn_cfg: ConnectionConfig, output_dir: str | Path) -> None:
+    def __init__(
+        self, conn_cfg: ConnectionConfig, output_dir: str | Path, schemas: str = ""
+    ) -> None:
         super().__init__()
         self.conn_cfg = conn_cfg
         self.output_dir = Path(output_dir)
+        self.schemas = schemas
         self.signals = WorkerSignals()
 
     def run(self) -> None:  # noqa: C901 (Qt entrypoint)
@@ -44,7 +47,9 @@ class ReverseEngineerWorker(QRunnable):
             self.signals.status.emit(message)
 
         try:
-            result = service.run(self.conn_cfg, self.output_dir, progress=progress)
+            result = service.run(
+                self.conn_cfg, self.output_dir, progress=progress, schemas=self.schemas or None
+            )
             self.signals.status.emit(f"Готово: {result}")
             self.signals.finished.emit(result)
         except ReverseEngineerError as e:

@@ -95,7 +95,9 @@ def _make_compare_dialog(store, settings, parent):
 def _make_reverse_engineer_worker(store, settings: ReverseEngineerSettings):
     from db_project_manager.presentation.gui.widgets.workers import ReverseEngineerWorker
 
-    return ReverseEngineerWorker(store.load_by_name(settings.connection), settings.output_dir)
+    return ReverseEngineerWorker(
+        store.load_by_name(settings.connection), settings.output_dir, schemas=settings.schemas
+    )
 
 
 def _make_deploy_validate_worker(store, settings: DeployValidateSettings):
@@ -281,7 +283,7 @@ def _make_deploy_reset_worker(store, settings: DeployResetSettings):
 ACTIONS: list[ActionSpec] = [
     ActionSpec(
         action_id="reverse_engineer",
-        title="Создать проект базы по подключению PG",
+        title="Создать проект базы по подключению",
         settings_model=ReverseEngineerSettings,
         make_dialog=_make_reverse_engineer_dialog,
         make_worker=_make_reverse_engineer_worker,

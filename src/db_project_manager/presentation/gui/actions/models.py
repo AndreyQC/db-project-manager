@@ -15,6 +15,10 @@ class ReverseEngineerSettings(BaseModel):
 
     connection: str = ""
     output_dir: str = ""
+    #: Schema filter of the run (task 20261209_001): names and ``*`` / ``?``
+    #: masks, comma-separated. Empty = all schemas. Applied for this run only
+    #: (never written into the connection file); supported by Snowflake.
+    schemas: str = ""
 
 
 class DeployValidateSettings(BaseModel):
