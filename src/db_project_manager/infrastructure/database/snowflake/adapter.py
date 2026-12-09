@@ -11,7 +11,10 @@ is a separate follow-up phase, mirroring the CH adapter's staged rollout.
 Object sources (see queries.py docstring):
 
 * listing + comments + query text — ``SHOW`` commands (dict rows);
-* columns/constraints — INFORMATION_SCHEMA with bind parameters;
+* columns — INFORMATION_SCHEMA with bind parameters;
+* constraints — ``SHOW PRIMARY / IMPORTED / UNIQUE KEYS`` (one pass per
+  schema; INFORMATION_SCHEMA.KEY_COLUMN_USAGE is not readable with every
+  role — live finding 2026-12-09);
 * routine bodies — ``GET_DDL`` (views take their query from SHOW text).
 
 Read-only by construction (task 20261209_001): the driver is reached in
@@ -319,11 +322,13 @@ class SnowflakeAdapter(DatabaseAdapter):
         return names
 
     def _get_schema_structure(self, db: str, schema: str, comment: Any) -> dict[str, Any]:
+        # Constraints are a per-schema SHOW pass, not a query per table.
+        constraints = self._get_constraints(db, schema)
         return {
             "name": schema,
             "comment": comment,
             "sequences": self._get_sequences(db, schema),
-            "tables": self._get_tables(db, schema),
+            "tables": self._get_tables(db, schema, constraints),
             "indexes": [],
             "views": self._get_views(db, schema),
             "materialized_views": self._get_matviews(db, schema),
@@ -435,7 +440,9 @@ class SnowflakeAdapter(DatabaseAdapter):
 
     # --- per-kind builders ---------------------------------------------------
 
-    def _get_tables(self, db: str, schema: str) -> list[dict[str, Any]]:
+    def _get_tables(
+        self, db: str, schema: str, constraints: dict[str, list[dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
         """Regular tables.
 
         ``SHOW TABLES`` lists views and the other table kinds too; only
@@ -451,13 +458,20 @@ class SnowflakeAdapter(DatabaseAdapter):
             if kind != "TABLE":
                 skipped[kind] += 1
                 continue
-            tables.append(self._build_table(db, schema, name, row.get("comment")))
+            tables.append(self._build_table(db, schema, name, row.get("comment"), constraints.get(name, [])))
         if skipped:
             detail = ", ".join(f"{k}: {v}" for k, v in sorted(skipped.items()))
             logger.warning(f"Snowflake RE: схема {schema} — в SHOW TABLES пропущено ({detail})")
         return tables
 
-    def _build_table(self, db: str, schema: str, name: str, comment: Any) -> dict[str, Any]:
+    def _build_table(
+        self,
+        db: str,
+        schema: str,
+        name: str,
+        comment: Any,
+        constraints: list[dict[str, Any]],
+    ) -> dict[str, Any]:
         col_rows = self._exec(q.GET_COLUMNS, {"schema": schema, "table": name})
         columns = []
         for col_name, col_type, nullable, col_default, char_len, num_p, num_s, col_comment in col_rows:
@@ -488,63 +502,99 @@ class SnowflakeAdapter(DatabaseAdapter):
             "name": name,
             "comment": comment,
             "columns": columns,
-            "constraints": self._get_constraints(schema, name),
+            "constraints": constraints,
             "primary_keys": [],
             "indexes": [],
             "distribution": None,
             "storage_options": None,
         }
 
-    def _get_constraints(self, schema: str, table: str) -> list[dict[str, Any]]:
-        """Group INFORMATION_SCHEMA constraint rows into PG-shaped dicts.
+    #: Constraint kinds in the order they are emitted into CREATE TABLE.
+    _CONSTRAINT_ORDER: ClassVar[dict[str, int]] = {
+        "PRIMARY KEY": 0,
+        "UNIQUE": 1,
+        "FOREIGN KEY": 2,
+    }
 
-        ``definition`` is rendered here (PK/UNIQUE column lists, FK targets)
-        because the shared table template interpolates it verbatim.
+    def _get_constraints(self, db: str, schema: str) -> dict[str, list[dict[str, Any]]]:
+        """PK / UNIQUE / FK of every table, from ``SHOW ... KEYS``.
+
+        Returns ``{table_name: [constraint, ...]}`` with PG-shaped dicts whose
+        ``definition`` (PK/UNIQUE column lists, FK targets) is rendered here —
+        the shared table template interpolates it verbatim. CHECK constraints
+        never appear (Snowflake CHECK is hybrid-table-only).
+
+        ``INFORMATION_SCHEMA.KEY_COLUMN_USAGE`` is not readable with every
+        role (live finding 2026-12-09: error 002003 with role DEV_CIS), while
+        the SHOW commands need neither a warehouse nor INFORMATION_SCHEMA
+        privileges — and they are one pass per schema, not a query per table.
+
+        Composite keys keep all columns: SHOW returns one row per column with
+        ``key_sequence`` (as a string), ordered here numerically; a composite
+        FK lists every referenced column.
         """
-        rows = self._exec(q.GET_CONSTRAINTS, {"schema": schema, "table": table})
-        grouped: dict[str, dict[str, Any]] = {}
-        for (
-            cname,
-            ctype,
-            ctable,
-            col_name,
-            ref_cname,
-            ref_schema,
-            ref_table,
-            ref_col,
-        ) in rows:
-            if ctype == "CHECK":
-                continue  # hybrid-table-only in Snowflake; not part of MVP
-            entry = grouped.setdefault(
-                str(cname),
-                {
-                    "name": cname,
-                    "type": ctype,
-                    "schema": schema,
-                    "table_name": ctable,
-                    "columns": [],
-                    "referenced_table_schema": ref_schema,
-                    "referenced_table_name": ref_table,
-                    "referenced_column_name": ref_col,
-                    "definition": "",
-                    "comment": None,
-                },
-            )
-            if col_name is not None:
-                entry["columns"].append(str(col_name))
-        for entry in grouped.values():
-            cols = ", ".join(entry["columns"])
-            if entry["type"] == "FOREIGN KEY":
-                entry["definition"] = (
-                    f"FOREIGN KEY ({cols}) REFERENCES "
-                    f"{entry['referenced_table_schema']}.{entry['referenced_table_name']}"
-                    f" ({entry['referenced_column_name']})"
+        scope = self._schema_scope(db, schema)
+        grouped: dict[str, dict[str, dict[str, Any]]] = {}
+
+        def collect(command: str, type_name: str, table_key: str, name_key: str, col_key: str) -> None:
+            for row in self._show(command, scope):
+                table = str(row.get(table_key) or "")
+                cname = str(row.get(name_key) or "")
+                col = row.get(col_key)
+                if not table or not cname or col is None:
+                    continue
+                entry = grouped.setdefault(table, {}).setdefault(
+                    cname,
+                    {
+                        "name": cname,
+                        "type": type_name,
+                        "schema": schema,
+                        "table_name": table,
+                        "columns": [],
+                        "referenced_table_schema": None,
+                        "referenced_table_name": None,
+                        "referenced_column_name": None,
+                        "definition": "",
+                        "comment": row.get("comment"),
+                        "_seq": [],
+                        "_ref_seq": [],
+                    },
                 )
-            elif entry["type"] == "PRIMARY KEY":
-                entry["definition"] = f"PRIMARY KEY ({cols})"
-            elif entry["type"] == "UNIQUE":
-                entry["definition"] = f"UNIQUE ({cols})"
-        return list(grouped.values())
+                seq = int(str(row.get("key_sequence") or 0))
+                entry["_seq"].append((seq, str(col)))
+                if type_name == "FOREIGN KEY":
+                    entry["referenced_table_schema"] = row.get("pk_schema_name")
+                    entry["referenced_table_name"] = row.get("pk_table_name")
+                    ref_col = row.get("pk_column_name")
+                    if ref_col is not None:
+                        entry["_ref_seq"].append((seq, str(ref_col)))
+
+        collect(q.SHOW_PRIMARY_KEYS, "PRIMARY KEY", "table_name", "constraint_name", "column_name")
+        collect(q.SHOW_UNIQUE_KEYS, "UNIQUE", "table_name", "constraint_name", "column_name")
+        collect(q.SHOW_IMPORTED_KEYS, "FOREIGN KEY", "fk_table_name", "fk_name", "fk_column_name")
+
+        result: dict[str, list[dict[str, Any]]] = {}
+        for table, by_name in grouped.items():
+            entries = []
+            for entry in by_name.values():
+                columns = [col for _seq, col in sorted(entry.pop("_seq"))]
+                entry["columns"] = columns
+                if entry["type"] == "FOREIGN KEY":
+                    ref_columns = [col for _seq, col in sorted(entry.pop("_ref_seq"))]
+                    entry["referenced_column_name"] = ref_columns[0] if ref_columns else None
+                    entry["definition"] = (
+                        f"FOREIGN KEY ({', '.join(columns)}) REFERENCES "
+                        f"{entry['referenced_table_schema']}.{entry['referenced_table_name']}"
+                        f" ({', '.join(ref_columns)})"
+                    )
+                elif entry["type"] == "PRIMARY KEY":
+                    entry["definition"] = f"PRIMARY KEY ({', '.join(columns)})"
+                else:
+                    entry["definition"] = f"UNIQUE ({', '.join(columns)})"
+                entries.append(entry)
+            entries.sort(key=lambda e: (self._CONSTRAINT_ORDER.get(e["type"], 9), str(e["name"])))
+            result[table] = entries
+        return result
 
     def _object_columns(self, schema: str, name: str) -> list[dict[str, Any]]:
         """Column names and comments of a view / materialized view."""

@@ -6,6 +6,11 @@ INFORMATION_SCHEMA; object bodies come from ``GET_DDL``. SHOW cannot bind
 parameters: its scope is built from server-sourced names, escaped and
 double-quoted by the adapter. Everything else is bound.
 
+Constraints come from ``SHOW PRIMARY / IMPORTED / UNIQUE KEYS`` rather than
+``INFORMATION_SCHEMA.KEY_COLUMN_USAGE``: the view is not readable with every
+role (live finding 2026-12-09, error 002003 on KEY_COLUMN_USAGE), while the
+SHOW commands need neither warehouse nor INFORMATION_SCHEMA privileges.
+
 Bind style is pyformat — the only one the driver accepts: ``:name`` fails with
 «Bind variable not set», ``?`` with a tuple raises TypeError (20261209_001).
 
@@ -42,37 +47,6 @@ GET_COLUMNS = """
     ORDER BY ORDINAL_POSITION
 """
 
-#: Constraints of one table with their columns and, for FKs, the referenced
-#: (schema, table, column) resolved through UNIQUE_CONSTRAINT_NAME. CHECK
-#: rows are filtered out downstream (Snowflake CHECK is hybrid-table-only).
-GET_CONSTRAINTS = """
-    SELECT
-        tc.CONSTRAINT_NAME,
-        tc.CONSTRAINT_TYPE,
-        tc.TABLE_NAME,
-        kcu.COLUMN_NAME,
-        rc.UNIQUE_CONSTRAINT_NAME,
-        ref_tc.TABLE_SCHEMA,
-        ref_tc.TABLE_NAME,
-        ref_kcu.COLUMN_NAME
-    FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
-    LEFT JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu
-        ON kcu.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA
-        AND kcu.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
-    LEFT JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS rc
-        ON rc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA
-        AND rc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
-    LEFT JOIN INFORMATION_SCHEMA.TABLE_CONSTRAINTS ref_tc
-        ON ref_tc.CONSTRAINT_SCHEMA = rc.UNIQUE_CONSTRAINT_SCHEMA
-        AND ref_tc.CONSTRAINT_NAME = rc.UNIQUE_CONSTRAINT_NAME
-    LEFT JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ref_kcu
-        ON ref_kcu.CONSTRAINT_SCHEMA = rc.UNIQUE_CONSTRAINT_SCHEMA
-        AND ref_kcu.CONSTRAINT_NAME = rc.UNIQUE_CONSTRAINT_NAME
-    WHERE tc.TABLE_SCHEMA = %(schema)s
-      AND tc.TABLE_NAME = %(table)s
-    ORDER BY tc.CONSTRAINT_NAME, kcu.ORDINAL_POSITION
-"""
-
 #: Per-object DDL. ``kind`` must be one of GET_DDL_KINDS (adapter-validated);
 #: ``fq`` = "DB.SCHEMA.NAME" (["(TYPE, ...)"] for routines) — adapter-built.
 GET_DDL_SQL = "SELECT GET_DDL(%(kind)s, %(fq)s)"
@@ -97,6 +71,9 @@ SHOW_MATERIALIZED_VIEWS = "MATERIALIZED VIEWS"
 SHOW_SEQUENCES = "SEQUENCES"
 SHOW_FUNCTIONS = "USER FUNCTIONS"
 SHOW_PROCEDURES = "PROCEDURES"
+SHOW_PRIMARY_KEYS = "PRIMARY KEYS"
+SHOW_IMPORTED_KEYS = "IMPORTED KEYS"
+SHOW_UNIQUE_KEYS = "UNIQUE KEYS"
 
 SHOW_COMMANDS = frozenset(
     {
@@ -107,6 +84,9 @@ SHOW_COMMANDS = frozenset(
         SHOW_SEQUENCES,
         SHOW_FUNCTIONS,
         SHOW_PROCEDURES,
+        SHOW_PRIMARY_KEYS,
+        SHOW_IMPORTED_KEYS,
+        SHOW_UNIQUE_KEYS,
     }
 )
 
@@ -116,7 +96,6 @@ RE_STATEMENTS = frozenset(
         PING,
         CURRENT_DATABASE,
         GET_COLUMNS.strip(),
-        GET_CONSTRAINTS.strip(),
         GET_DDL_SQL,
     }
 )
