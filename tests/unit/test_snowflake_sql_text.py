@@ -42,6 +42,13 @@ def test_as_inside_quoted_text_is_not_the_separator() -> None:
     assert columns == ("A",)
 
 
+def test_unquoted_column_names_fold_to_upper_case() -> None:
+    """Snowflake folds unquoted identifiers; INFORMATION_SCHEMA reports them upper."""
+    text = 'create view v (id, partition_date, "MixedCase") as select 1, 2, 3'
+    _query, columns = extract_view_query(text)
+    assert columns == ("ID", "PARTITION_DATE", "MixedCase")
+
+
 def test_header_clauses_do_not_look_like_a_column_list() -> None:
     text = (
         "create materialized view mv cluster by (d) comment = 'daily' "

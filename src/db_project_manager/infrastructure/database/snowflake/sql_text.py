@@ -174,7 +174,10 @@ def _declared_columns(header: str) -> tuple[str, ...] | None:
             j = 0
             while j < len(item) and _is_word_char(item[j]):
                 j += 1
-            names.append(item[:j])
+            # Unquoted identifiers fold to upper case in Snowflake — that is
+            # what INFORMATION_SCHEMA reports back (live finding 2026-12-09:
+            # ``partition_date`` in the view header vs PARTITION_DATE).
+            names.append(item[:j].upper())
     return tuple(names)
 
 
