@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from db_project_manager.application.capabilities import CapabilityError
 from db_project_manager.application.mcp_service import MCPPermissionError
 from db_project_manager.infrastructure.config.app_config import CFG, PathsConfig
 from db_project_manager.presentation.mcp import tools as tools_module
@@ -354,3 +355,30 @@ def test_profile_tables_returns_profiles_and_logs(box):
     finally:
         box.profiles = original
     assert result[0]["table_name"] == "t"
+
+
+# --- 20261209_002: capability refusal is a structured rejection ------------
+
+
+class _CapabilityRaisingApply(FakeDeployApplyService):
+    def apply(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        raise CapabilityError("deploy apply", "snowflake", "sf")
+
+
+class _CapabilityRaisingReset(FakeSchemaResetService):
+    def collect(self, directory, conn_cfg):  # noqa: ANN001
+        raise CapabilityError("deploy reset", "snowflake", "sf")
+
+
+def test_deploy_apply_capability_rejected(box, monkeypatch):
+    monkeypatch.setattr(tools_module, "DeployApplyService", _CapabilityRaisingApply)
+    result = box.deploy_apply("deploy_conn")
+    assert result["status"] == "rejected"
+    assert "не реализована" in result["error"]
+
+
+def test_deploy_reset_capability_rejected(box, monkeypatch):
+    monkeypatch.setattr(tools_module, "SchemaResetService", _CapabilityRaisingReset)
+    result = box.deploy_reset("deploy_conn", confirm_database="db")
+    assert result["status"] == "rejected"
+    assert "не реализована" in result["error"]

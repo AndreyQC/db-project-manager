@@ -28,6 +28,21 @@ class NotSupportedError(DatabaseError):
     """
 
 
+#: Capability keys for :attr:`DatabaseAdapter.capabilities` (task 20261209_002).
+#: Application and presentation layers check them BEFORE connecting, so an
+#: action an engine does not implement is refused with a clear message instead
+#: of failing after the connection is opened (Snowflake SSO would open a
+#: browser first).
+CAP_REVERSE_ENGINEER = "reverse_engineer"
+CAP_DEPLOY = "deploy"
+CAP_RESET = "reset"
+CAP_INIT_SERVICE_SCHEMA = "init_service_schema"
+CAP_PROFILE = "profile"
+CAP_EXPLAIN = "explain"
+CAP_SCHEMA_FILTER = "schema_filter"
+CAP_WRITE_SCRIPT = "write_script"
+
+
 class DatabaseAdapter(ABC):
     """Abstract base for database-specific adapters.
 
@@ -49,6 +64,10 @@ class DatabaseAdapter(ABC):
     #: available).
     supports_readonly_txn: ClassVar[bool] = False
     supports_statement_timeout: ClassVar[bool] = False
+
+    #: Actions this engine implements end to end (task 20261209_002). Checked
+    #: before connecting; the default is the reverse-engineering surface.
+    capabilities: ClassVar[frozenset[str]] = frozenset({CAP_REVERSE_ENGINEER})
 
     @abstractmethod
     def connect(self, cfg: ConnectionConfig) -> None:

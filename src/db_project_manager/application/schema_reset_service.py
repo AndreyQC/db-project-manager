@@ -40,13 +40,18 @@ from pathlib import Path
 
 from loguru import logger
 
+from db_project_manager.application.capabilities import require_capability
 from db_project_manager.application.reverse_engineer import ProgressCallback
 from db_project_manager.domain.connection import ConnectionConfig
 from db_project_manager.infrastructure.config.codebase_manifest import (
     ManifestError,
     read_manifest,
 )
-from db_project_manager.infrastructure.database.base import DatabaseAdapter, DatabaseError
+from db_project_manager.infrastructure.database.base import (
+    CAP_RESET,
+    DatabaseAdapter,
+    DatabaseError,
+)
 from db_project_manager.infrastructure.database.registry import get_adapter
 from db_project_manager.infrastructure.deploy.canonical_ddl import DEFAULT_SERVICE_SCHEMA
 from db_project_manager.infrastructure.deploy.reset_report import (
@@ -166,7 +171,8 @@ class SchemaResetService:
         ``allow_drop_schemas`` flag (before connecting — fast, no I/O) and
         :class:`SchemaResetError` on manifest/db-type/connection problems.
         """
-        # Task 20261209_001: a read-only connection never resets anything.
+        # Task 20261209_002: engine capability first, then the read-only flag.
+        require_capability(target_cfg, CAP_RESET, "deploy reset")
         if refusal := target_cfg.read_only_refusal("deploy reset"):
             raise SchemaResetRejected(refusal)
         codebase_dir = Path(codebase_dir)
@@ -237,10 +243,11 @@ class SchemaResetService:
         """
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
-        if not plan.target.allow_drop_schemas:
-            raise SchemaResetRejected("Флаг allow_drop_schemas сброшен между collect и execute.")
+        require_capability(plan.target, CAP_RESET, "deploy reset")
         if refusal := plan.target.read_only_refusal("deploy reset"):
             raise SchemaResetRejected(refusal)
+        if not plan.target.allow_drop_schemas:
+            raise SchemaResetRejected("Флаг allow_drop_schemas сброшен между collect и execute.")
 
         result = ResetResult(
             target=plan.target.name or plan.target.database,

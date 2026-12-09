@@ -60,6 +60,8 @@ from db_project_manager.domain.deploy import ScriptRecord
 from db_project_manager.domain.query import ExplainResult, QueryResult
 from db_project_manager.domain.safety import TablePresenceStats
 from db_project_manager.infrastructure.database.base import (
+    CAP_REVERSE_ENGINEER,
+    CAP_SCHEMA_FILTER,
     DatabaseAdapter,
     DatabaseError,
     NotSupportedError,
@@ -185,6 +187,13 @@ class SnowflakeAdapter(DatabaseAdapter):
     #: The adapter honours the ``options.schemas`` reverse-engineering filter
     #: (task 20261209_001); the service checks this before connecting.
     supports_schema_filter: ClassVar[bool] = True
+
+    #: Phase 21 MVP: reverse-engineering only. Deploy/reset/profile/explain
+    #: and writes are not implemented (task 20261209_002) — actions that need
+    #: them are refused before connecting.
+    capabilities: ClassVar[frozenset[str]] = frozenset(
+        {CAP_REVERSE_ENGINEER, CAP_SCHEMA_FILTER}
+    )
 
     #: System schema excluded from RE (the only one INFORMATION_SCHEMA-level).
     _SYSTEM_SCHEMAS = frozenset({"INFORMATION_SCHEMA"})

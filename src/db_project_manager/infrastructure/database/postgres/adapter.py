@@ -24,6 +24,13 @@ from db_project_manager.domain.deploy import ScriptRecord
 from db_project_manager.domain.query import ExplainResult, QueryResult
 from db_project_manager.domain.safety import StatsConfidence, TablePresenceStats
 from db_project_manager.infrastructure.database.base import (
+    CAP_DEPLOY,
+    CAP_EXPLAIN,
+    CAP_INIT_SERVICE_SCHEMA,
+    CAP_PROFILE,
+    CAP_RESET,
+    CAP_REVERSE_ENGINEER,
+    CAP_WRITE_SCRIPT,
     DatabaseAdapter,
     DatabaseError,
     NotSupportedError,
@@ -173,6 +180,18 @@ class PGDatabaseAdapter(DatabaseAdapter):
     # statement timeouts server-side.
     supports_readonly_txn: ClassVar[bool] = True
     supports_statement_timeout: ClassVar[bool] = True
+    # PG/GP implement the whole tool surface except the Snowflake-only filter.
+    capabilities: ClassVar[frozenset[str]] = frozenset(
+        {
+            CAP_REVERSE_ENGINEER,
+            CAP_DEPLOY,
+            CAP_RESET,
+            CAP_INIT_SERVICE_SCHEMA,
+            CAP_PROFILE,
+            CAP_EXPLAIN,
+            CAP_WRITE_SCRIPT,
+        }
+    )
 
     def __init__(self) -> None:
         self._engine: Engine | None = None
