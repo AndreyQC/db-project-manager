@@ -271,3 +271,181 @@ def test_save_snowflake_without_password(qapp, tmp_path, two_keys) -> None:
     assert cfg.type == "snowflake"
     assert cfg.port == 443
     assert cfg.password == ""
+
+
+# --- 20261208_001: Snowflake parameters (warehouse / schema / role / authenticator) ---
+
+
+def _new_snowflake_dialog(store: ConnectionStore) -> ConnectionDialog:
+    """Dialog with the required fields filled for a browser-auth Snowflake connection."""
+    dlg = ConnectionDialog(store, crypto_env=ENV_PRIMARY)
+    dlg.name_edit.setText("sf")
+    dlg.db_type_combo.setCurrentText("snowflake")
+    dlg.host_edit.setText("xy12345.eu-central-1.snowflakecomputing.com")
+    dlg.database_edit.setText("ANALYTICS")
+    dlg.username_edit.setText("user@example.com")
+    dlg.password_edit.setText("")
+    return dlg
+
+
+def test_snowflake_block_visible_only_for_snowflake(qapp) -> None:
+    dlg = ConnectionDialog(ConnectionStore())
+    # The row label too: QFormLayout keeps a label visible when its field is hidden.
+    assert not dlg.sf_group.isVisibleTo(dlg)
+    assert not dlg.sf_group_label.isVisibleTo(dlg)
+    dlg.db_type_combo.setCurrentText("snowflake")
+    assert dlg.sf_group.isVisibleTo(dlg)
+    assert dlg.sf_group_label.isVisibleTo(dlg)
+    dlg.db_type_combo.setCurrentText("postgres")
+    assert not dlg.sf_group.isVisibleTo(dlg)
+    assert not dlg.sf_group_label.isVisibleTo(dlg)
+
+
+def test_snowflake_authenticator_is_externalbrowser_by_default(qapp) -> None:
+    dlg = ConnectionDialog(ConnectionStore())
+    combo = dlg.sf_authenticator
+    assert [combo.itemData(i) for i in range(combo.count())] == ["externalbrowser"]
+    assert combo.currentData() == "externalbrowser"
+
+
+def test_snowflake_test_button_hint(qapp) -> None:
+    dlg = ConnectionDialog(ConnectionStore())
+    dlg.db_type_combo.setCurrentText("snowflake")
+    assert "браузер" in dlg.test_btn.toolTip().lower()
+    dlg.db_type_combo.setCurrentText("postgres")
+    assert dlg.test_btn.toolTip() == ""
+
+
+def test_snowflake_fields_saved_to_options(qapp, tmp_path, two_keys) -> None:
+    """Filled warehouse/role go to ``options``; an empty field is not written."""
+    store = ConnectionStore(tmp_path)
+    dlg = _new_snowflake_dialog(store)
+    dlg.sf_warehouse_edit.setText(" COMPUTE_WH ")
+    dlg.sf_schema_edit.setText("")
+    dlg.sf_role_edit.setText("ANALYST")
+
+    dlg._on_accept()
+
+    assert dlg.result() == QDialog.DialogCode.Accepted
+    cfg = store.load_by_name("sf")
+    assert cfg.options == {
+        "authenticator": "externalbrowser",
+        "warehouse": "COMPUTE_WH",
+        "role": "ANALYST",
+    }
+
+
+def test_snowflake_saved_connection_needs_no_password(qapp, tmp_path, two_keys) -> None:
+    """Contract with the adapter: a connection saved by the dialog yields connect
+    kwargs for the browser flow (regression: ``options: {}`` used to make the
+    adapter demand a password)."""
+    from db_project_manager.infrastructure.database.snowflake.adapter import build_connect_kwargs
+
+    store = ConnectionStore(tmp_path)
+    dlg = _new_snowflake_dialog(store)
+    dlg.sf_warehouse_edit.setText("COMPUTE_WH")
+    dlg._on_accept()
+
+    kwargs = build_connect_kwargs(store.load_by_name("sf"))
+    assert kwargs["authenticator"] == "externalbrowser"
+    assert "password" not in kwargs
+    assert kwargs["warehouse"] == "COMPUTE_WH"
+    assert kwargs["account"] == "xy12345.eu-central-1"
+
+
+def test_edit_restores_snowflake_fields_and_keeps_foreign_options(qapp, tmp_path, two_keys) -> None:
+    store = ConnectionStore(tmp_path)
+    store.save(
+        ConnectionConfig(
+            name="sf",
+            type="snowflake",
+            host="xy12345",
+            port=443,
+            database="ANALYTICS",
+            username="u",
+            options={
+                "authenticator": "externalbrowser",
+                "warehouse": "COMPUTE_WH",
+                "schema": "CORE",
+                "role": "ANALYST",
+                "account": "xy12345",
+                "client_store_temporary_credential": False,
+            },
+        ),
+        crypto_env=ENV_PRIMARY,
+    )
+    dlg = ConnectionDialog(store, name="sf", crypto_env=ENV_PRIMARY)
+    assert dlg.sf_group.isVisibleTo(dlg)
+    assert dlg.sf_warehouse_edit.text() == "COMPUTE_WH"
+    assert dlg.sf_schema_edit.text() == "CORE"
+    assert dlg.sf_role_edit.text() == "ANALYST"
+    assert dlg.sf_authenticator.currentData() == "externalbrowser"
+
+    dlg.sf_role_edit.setText("")  # cleared -> removed from options
+    dlg._on_accept()
+
+    assert dlg.result() == QDialog.DialogCode.Accepted
+    options = store.load_by_name("sf").options
+    assert options["authenticator"] == "externalbrowser"
+    assert options["warehouse"] == "COMPUTE_WH"
+    assert options["schema"] == "CORE"
+    assert "role" not in options
+    # Keys the dialog does not edit survive the re-save (used to be dropped).
+    assert options["account"] == "xy12345"
+    assert options["client_store_temporary_credential"] is False
+
+
+def test_edit_keeps_foreign_options_for_other_db_types(qapp, tmp_path, two_keys) -> None:
+    store = ConnectionStore(tmp_path)
+    store.save(_make_cfg().model_copy(update={"options": {"sslmode": "require"}}), crypto_env=ENV_PRIMARY)
+    dlg = ConnectionDialog(store, name="prod", crypto_env=ENV_PRIMARY)
+    assert not dlg.sf_group.isVisibleTo(dlg)
+
+    dlg._on_accept()
+
+    assert dlg.result() == QDialog.DialogCode.Accepted
+    assert store.load_by_name("prod").options == {"sslmode": "require"}
+
+
+def test_switching_type_away_from_snowflake_drops_its_options(qapp, tmp_path, two_keys) -> None:
+    """Snowflake-only keys must not leak into another driver's connect args."""
+    store = ConnectionStore(tmp_path)
+    store.save(
+        ConnectionConfig(
+            name="sf",
+            type="snowflake",
+            host="xy12345",
+            port=443,
+            database="ANALYTICS",
+            username="u",
+            options={"authenticator": "externalbrowser", "warehouse": "COMPUTE_WH"},
+        ),
+        crypto_env=ENV_PRIMARY,
+    )
+    dlg = ConnectionDialog(store, name="sf", crypto_env=ENV_PRIMARY)
+    dlg.db_type_combo.setCurrentText("postgres")
+
+    dlg._on_accept()
+
+    assert dlg.result() == QDialog.DialogCode.Accepted
+    assert store.load_by_name("sf").options == {}
+
+
+# --- 20261209_001: read-only connection flag ---
+
+
+def test_read_only_flag_saved_and_reloaded(qapp, tmp_path, two_keys) -> None:
+    store = ConnectionStore(tmp_path)
+    dlg = ConnectionDialog(store, crypto_env=ENV_PRIMARY)
+    _fill_required(dlg)
+    dlg.read_only_check.setChecked(True)
+    dlg._on_accept()
+
+    assert store.load_by_name("prod").read_only is True
+    edit = ConnectionDialog(store, name="prod", crypto_env=ENV_PRIMARY)
+    assert edit.read_only_check.isChecked()
+
+
+def test_read_only_defaults_off(qapp) -> None:
+    dlg = ConnectionDialog(ConnectionStore())
+    assert dlg.read_only_check.isChecked() is False

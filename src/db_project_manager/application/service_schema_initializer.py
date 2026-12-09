@@ -31,8 +31,13 @@ from collections.abc import Callable
 
 from loguru import logger
 
+from db_project_manager.application.capabilities import require_capability
 from db_project_manager.domain.connection import ConnectionConfig
-from db_project_manager.infrastructure.database.base import DatabaseAdapter, DatabaseError
+from db_project_manager.infrastructure.database.base import (
+    CAP_INIT_SERVICE_SCHEMA,
+    DatabaseAdapter,
+    DatabaseError,
+)
 from db_project_manager.infrastructure.database.registry import get_adapter
 from db_project_manager.infrastructure.deploy.canonical_ddl import (
     DEFAULT_SERVICE_SCHEMA,
@@ -125,7 +130,13 @@ class ServiceSchemaInitializer:
           4. For each missing table → render canonical DDL → ``execute_script``
              (each table separately so a partial failure leaves a clear log).
           5. Read back ``adapter.get_schema_version`` for the result.
+
+        A read-only connection is refused before connecting (task 20261209_001);
+        an engine without the service schema is refused even earlier (20261209_002).
         """
+        require_capability(conn_cfg, CAP_INIT_SERVICE_SCHEMA, "deploy init-service-schema")
+        if refusal := conn_cfg.read_only_refusal("deploy init-service-schema"):
+            raise ServiceSchemaInitializerError(refusal)
         self._emit(progress, "Подключение к целевой БД…", 0, 3)
         adapter = self._adapter_factory(conn_cfg)
         try:

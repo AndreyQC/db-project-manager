@@ -65,6 +65,13 @@ def test_reverse_engineer_cli_string(tmp_path):
     )
 
 
+def test_reverse_engineer_cli_string_with_schemas(tmp_path):
+    store = _store(tmp_path)
+    s = ReverseEngineerSettings(connection="qr", output_dir="C:/out/qr", schemas="CIS_DSP_PER, CIS_*")
+    cmd = build_cli_reverse_engineer(s, store)
+    assert cmd.endswith('--schemas "CIS_DSP_PER, CIS_*"')
+
+
 def test_deploy_validate_cli_string_flags_on(tmp_path):
     store = _store(tmp_path)
     s = DeployValidateSettings(
@@ -237,7 +244,13 @@ def _patch_common(monkeypatch):
 
 def test_contract_reverse_engineer(tmp_path, monkeypatch):
     _patch_common(monkeypatch)
-    fake_service = SimpleNamespace(run=lambda conn, out, progress=None: Path(out))
+    seen: dict = {}
+
+    def run(conn, out, progress=None, schemas=None):
+        seen["schemas"] = schemas
+        return Path(out)
+
+    fake_service = SimpleNamespace(run=run)
     monkeypatch.setattr(cli_main, "build_default_service", lambda: fake_service)
 
     store = _store(tmp_path)
@@ -246,6 +259,30 @@ def test_contract_reverse_engineer(tmp_path, monkeypatch):
     )
     result = runner.invoke(cli_main.app, _argv(cmd))
     assert result.exit_code == 0, result.output
+    assert seen["schemas"] is None
+
+
+def test_contract_reverse_engineer_schemas(tmp_path, monkeypatch):
+    _patch_common(monkeypatch)
+    seen: dict = {}
+
+    def run(conn, out, progress=None, schemas=None):
+        seen["schemas"] = schemas
+        return Path(out)
+
+    fake_service = SimpleNamespace(run=run)
+    monkeypatch.setattr(cli_main, "build_default_service", lambda: fake_service)
+
+    store = _store(tmp_path)
+    cmd = build_cli_reverse_engineer(
+        ReverseEngineerSettings(
+            connection="qr", output_dir=str(tmp_path / "out"), schemas="CIS_DSP_PER, CIS_*"
+        ),
+        store,
+    )
+    result = runner.invoke(cli_main.app, _argv(cmd))
+    assert result.exit_code == 0, result.output
+    assert seen["schemas"] == "CIS_DSP_PER, CIS_*"
 
 
 def test_contract_deploy_validate(tmp_path, monkeypatch):

@@ -66,6 +66,8 @@ class ReverseEngineerService:
         conn_cfg: ConnectionConfig,
         output_dir: str | Path,
         progress: ProgressCallback | None = None,
+        schemas: str | None = None,
+        detail: Callable[[str], None] | None = None,
     ) -> Path:
         """Run reverse engineering and return the generated tree root.
 
@@ -74,9 +76,39 @@ class ReverseEngineerService:
             output_dir: Root directory for generated files. A per-database
                 subdirectory is created underneath.
             progress: Optional callback receiving (message, current, total).
+            schemas: Optional schema filter — names and ``*`` / ``?`` masks,
+                comma-separated (task 20261209_001). Applied for this run
+                only, via ``options.schemas``; the connection file is not
+                touched. Only adapters with ``supports_schema_filter``
+                (Snowflake) accept it — others are refused before connecting.
+            detail: Optional fine-grained progress (one message per N objects)
+                while the structure is read. Passed to adapters that expose
+                ``set_structure_progress`` (Snowflake today); the GUI shows it
+                as a moving status line, the base adapter contract is
+                unchanged.
         """
         output_dir = Path(output_dir)
-        adapter = self._adapter_factory(conn_cfg)
+        # An unknown connection type fails in the registry: convert it to the
+        # service's own error so CLI shows a message instead of a traceback.
+        try:
+            adapter = self._adapter_factory(conn_cfg)
+        except DatabaseError as e:
+            raise ReverseEngineerError(str(e)) from e
+        if detail is not None:
+            setter = getattr(adapter, "set_structure_progress", None)
+            if setter is not None:
+                setter(detail)
+        schema_filter = schemas.strip() if isinstance(schemas, str) else schemas
+        if schema_filter:
+            if not getattr(adapter, "supports_schema_filter", False):
+                raise ReverseEngineerError(
+                    f"Фильтр схем не поддерживается подключениями типа {conn_cfg.type!r}; "
+                    f"очистите поле «Схемы» или используйте подключение с поддержкой фильтра "
+                    f"(сейчас — Snowflake)."
+                )
+            conn_cfg = conn_cfg.model_copy(
+                update={"options": {**conn_cfg.options, "schemas": schema_filter}}
+            )
 
         try:
             total = 5 if self._qualify_service is not None else 4
@@ -242,6 +274,38 @@ class ReverseEngineerService:
     def _emit(progress: ProgressCallback | None, message: str, current: int, total: int) -> None:
         if progress is not None:
             progress(message, current, total)
+
+
+def fetch_schema_names(
+    conn_cfg: ConnectionConfig,
+    adapter_factory: Callable[[ConnectionConfig], DatabaseAdapter] | None = None,
+) -> list[str]:
+    """Schema names of the connection for the GUI «Выбрать…» picker (read-only).
+
+    Uses the adapter's ``supports_schema_filter`` capability and its
+    ``list_schema_names()``; engines without the filter get a clear error
+    instead of a silent empty list. Connects and disconnects around the read.
+
+    Args:
+        conn_cfg: Connection to read the schema list from.
+        adapter_factory: Adapter constructor (defaults to the registry).
+    """
+    adapter = (adapter_factory or get_adapter)(conn_cfg)
+    if not getattr(adapter, "supports_schema_filter", False):
+        raise ReverseEngineerError(
+            f"Список схем доступен только для подключений с фильтром схем "
+            f"(сейчас — Snowflake); тип {conn_cfg.type!r}."
+        )
+    try:
+        adapter.connect(conn_cfg)
+        lister = getattr(adapter, "list_schema_names", None)
+        if lister is None:
+            raise ReverseEngineerError("Адаптер не умеет перечислять схемы.")
+        return list(lister())
+    except DatabaseError as e:
+        raise ReverseEngineerError(str(e)) from e
+    finally:
+        adapter.disconnect()
 
 
 def build_default_service() -> ReverseEngineerService:

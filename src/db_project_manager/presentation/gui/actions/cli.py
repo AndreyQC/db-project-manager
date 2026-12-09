@@ -31,10 +31,14 @@ def _quote(value: str) -> str:
 
 def build_cli_reverse_engineer(settings: ReverseEngineerSettings, store: ConnectionStore) -> str:
     conn_file = store.path_for(settings.connection)
-    return (
-        f"db-pm reverse-engineer --connection-file {_quote(str(conn_file))} "
-        f"--output {_quote(settings.output_dir)}"
-    )
+    parts = [
+        "db-pm reverse-engineer",
+        f"--connection-file {_quote(str(conn_file))}",
+        f"--output {_quote(settings.output_dir)}",
+    ]
+    if settings.schemas:
+        parts.append(f"--schemas {_quote(settings.schemas)}")
+    return " ".join(parts)
 
 
 def build_cli_deploy_validate(settings: DeployValidateSettings, store: ConnectionStore) -> str:

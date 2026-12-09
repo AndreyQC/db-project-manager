@@ -29,6 +29,7 @@ from typing import Mapping
 
 from loguru import logger
 
+from db_project_manager.application.capabilities import require_capability
 from db_project_manager.application.graph_service import BuildGraphService
 from db_project_manager.application.script_runner import (
     ScriptExecutionError,
@@ -37,7 +38,11 @@ from db_project_manager.application.script_runner import (
 from db_project_manager.domain.connection import ConnectionConfig
 from db_project_manager.domain.graph import Vertex
 from db_project_manager.infrastructure.config.codebase_manifest import read_manifest
-from db_project_manager.infrastructure.database.base import DatabaseAdapter, DatabaseError
+from db_project_manager.infrastructure.database.base import (
+    CAP_DEPLOY,
+    DatabaseAdapter,
+    DatabaseError,
+)
 from db_project_manager.infrastructure.database.registry import get_adapter
 from db_project_manager.infrastructure.deploy.canonical_ddl import (
     DEFAULT_SERVICE_SCHEMA,
@@ -161,8 +166,15 @@ class DeployValidateService:
 
         Raises:
             DeployPermissionError: user lacks CREATEDB.
-            DeployError: early-DDL failure or (without continue_on_error) any failure.
+            DeployError: early-DDL failure or (without continue_on_error) any failure,
+                or a read_only target connection.
         """
+        # Task 20261209_002: engine capability first, then the connection flag.
+        # Validation deploy creates a temp database — a read-only connection is
+        # refused before anything is read or sent.
+        require_capability(conn_cfg, CAP_DEPLOY, "deploy validate")
+        if refusal := conn_cfg.read_only_refusal("deploy validate"):
+            raise DeployError(refusal)
         codebase_dir = Path(codebase_dir)
         # One resolved values set for the whole run: graph build (with its
         # aggregated fail-fast on unresolved placeholders) and file reads below.

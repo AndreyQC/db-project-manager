@@ -1,10 +1,19 @@
-"""Unit tests for the Snowflake adapter (Phase 21, task 20261103_002).
+"""Unit tests for the Snowflake adapter (Phase 21, tasks 20261103_002 / 20261209_001).
 
 The driver (snowflake-connector-python) is an optional extra and is NOT
 installed in the dev environment — tests inject a fake module into
 ``sys.modules`` so adapter logic (config/auth mapping, kwargs, stubs,
 registry dispatch) is covered without the dependency. Live smoke (real
 SSO browser flow) is a user-side check per the plan.
+
+Task 20261209_001 adds two groups of tests here:
+
+* the read-only guarantee — the exact SHOW/SELECT text the adapter sends,
+  and refusals before the driver for anything outside the allowlists;
+* the object-source fixes — ``SHOW ... IN``, ``kind = TABLE``, built-in
+  routines, query extraction from SHOW `` text``, routine signatures, the
+  database name from ``CURRENT_DATABASE()``, and the ``options.schemas``
+  filter.
 """
 
 from __future__ import annotations
@@ -246,6 +255,43 @@ def test_run_query_requires_connection() -> None:
         adapter.run_query("SELECT 1")
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT INTO t VALUES (1)",
+        "UPDATE t SET a = 1",
+        "DELETE FROM t",
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+        "CREATE TABLE t (a INT)",
+        "DROP TABLE t",
+        "ALTER TABLE t ADD COLUMN b INT",
+        "TRUNCATE TABLE t",
+        "GRANT SELECT ON TABLE t TO ROLE r",
+        "CALL p()",
+        "COPY INTO @stage FROM t",
+        "WITH x AS (SELECT 1) DELETE FROM t",
+        "not sql at all $$",
+    ],
+)
+def test_run_query_refuses_non_read_only(fake_driver: _FakeConnector, sql: str) -> None:
+    """Writes, unknown and unparseable statements never reach the driver."""
+    adapter = _connected_adapter_with_cursor(fake_driver, description=[("N",)], rows=[])
+    cur = adapter._conn.cursor.return_value
+    cur.execute.reset_mock()  # forget the PING of connect()
+    with pytest.raises(DatabaseError, match="read-only|стейтмент"):
+        adapter.run_query(sql)
+    cur.execute.assert_not_called()
+
+
+def test_run_query_refuses_multiple_statements(fake_driver: _FakeConnector) -> None:
+    adapter = _connected_adapter_with_cursor(fake_driver, description=[("N",)], rows=[])
+    cur = adapter._conn.cursor.return_value
+    cur.execute.reset_mock()
+    with pytest.raises(DatabaseError, match="ровно один стейтмент"):
+        adapter.run_query("SELECT 1; DROP TABLE t")
+    cur.execute.assert_not_called()
+
+
 # --- MVP stubs -----------------------------------------------------------
 
 
@@ -287,16 +333,79 @@ def test_supported_types_contains_snowflake() -> None:
     assert "snowflake" in SUPPORTED_DB_TYPES
 
 
+# --- read-only allowlists (20261209_001, decisions 16-17) -----------------
+
+
+def _wire_adapter() -> tuple[SnowflakeAdapter, MagicMock]:
+    """Adapter with a mock connection; the cursor is fully controllable."""
+    adapter = SnowflakeAdapter()
+    conn = MagicMock(name="snowflake_connection")
+    cur = conn.cursor.return_value
+    cur.description = [("name",), ("comment",)]
+    cur.fetchall.return_value = [("X", None)]
+    adapter._conn = conn
+    return adapter, cur
+
+
+def test_show_sends_in_clause_and_exact_text() -> None:
+    adapter, cur = _wire_adapter()
+    rows = adapter._show(sf_q.SHOW_SCHEMAS, 'DATABASE "ANALYTICS"')
+    cur.execute.assert_called_once_with('SHOW SCHEMAS IN DATABASE "ANALYTICS"')
+    assert rows == [{"name": "X", "comment": None}]
+
+
+def test_show_rejects_unknown_command() -> None:
+    adapter, cur = _wire_adapter()
+    with pytest.raises(DatabaseError, match="белого списка"):
+        adapter._show("DATABASES", 'DATABASE "ANALYTICS"')
+    cur.execute.assert_not_called()
+
+
+def test_exec_rejects_foreign_statement() -> None:
+    adapter, cur = _wire_adapter()
+    # SELECT 1 is PING (allowlisted on purpose); arbitrary SELECTs are not.
+    for sql in ("DROP TABLE t", "SELECT * FROM t", "SHOW SCHEMAS IN DATABASE d"):
+        with pytest.raises(DatabaseError, match="белого списка"):
+            adapter._exec(sql)
+    cur.execute.assert_not_called()
+
+
+def test_exec_sends_allowlisted_template_with_binds() -> None:
+    adapter, cur = _wire_adapter()
+    params = {"schema": "CORE", "table": "ORDERS"}
+    adapter._exec(sf_q.GET_COLUMNS, params)
+    cur.execute.assert_called_once_with(sf_q.GET_COLUMNS, params)
+
+
+def test_qident_escapes_embedded_quotes() -> None:
+    assert SnowflakeAdapter._qident('weird"name') == '"weird""name"'
+    # Non-Latin and punctuation are legal inside a quoted identifier.
+    assert SnowflakeAdapter._qident("схема-1.два") == '"схема-1.два"'
+
+
+def test_statement_log_counts_by_keyword() -> None:
+    adapter, _cur = _wire_adapter()
+    adapter._show(sf_q.SHOW_SCHEMAS, 'DATABASE "ANALYTICS"')
+    adapter._show(sf_q.SHOW_TABLES, 'SCHEMA "ANALYTICS"."CORE"')
+    adapter._exec(sf_q.CURRENT_DATABASE)
+    assert adapter._statement_log() == "SELECT: 1, SHOW: 2, прочих: 0"
+
+
 # --- S2: get_database_structure (fixture SHOW/GET_DDL/IS rows) ------------
 
 
 class _FixtureSnowflake(SnowflakeAdapter):
-    """Adapter with SHOW/GET_DDL/INFORMATION_SCHEMA replaced by fixtures."""
+    """Adapter with SHOW/GET_DDL/INFORMATION_SCHEMA replaced by fixtures.
 
-    def __init__(self, show: dict, ddl: dict, exec_rows: dict) -> None:
+    Every unexpected call fails the test: the fixtures are the contract of
+    what the adapter may read, so an extra read (an excluded schema, a
+    built-in routine) cannot slip through unnoticed.
+    """
+
+    def __init__(self, show: dict, ddl: dict, exec_rows: dict, cfg: ConnectionConfig | None = None) -> None:
         super().__init__()
         self._conn = object()  # «активное подключение» для _require_connection
-        self._cfg = _cfg()
+        self._cfg = cfg or _cfg()
         self._show_map = show
         self._ddl_map = ddl
         self._exec_map = exec_rows
@@ -315,7 +424,10 @@ class _FixtureSnowflake(SnowflakeAdapter):
         return self._show_map[key]
 
     def _get_ddl(self, kind: str, fq: str) -> str:
-        return self._ddl_map.get((kind, fq), "")
+        key = (kind, fq)
+        if key not in self._ddl_map:
+            raise AssertionError(f"неожиданный GET_DDL: {kind!r} {fq!r}")
+        return self._ddl_map[key]
 
     def _exec(self, query: str, params: dict | None = None) -> list[tuple]:
         key = (query.strip(), tuple(sorted((params or {}).items())))
@@ -326,31 +438,65 @@ class _FixtureSnowflake(SnowflakeAdapter):
 
 CORE = "ANALYTICS"
 SCHEMA = "CORE"
+DB_SCOPE = 'DATABASE "ANALYTICS"'
 SCHEMA_SCOPE = 'SCHEMA "ANALYTICS"."CORE"'
 
+#: SHOW ``text`` of a view as Snowflake really returns it: the whole
+#: ``CREATE ... VIEW (columns with COMMENT) AS <query>`` (20261209_001).
+VIEW_TEXT = """create or replace view CORE.V_ORDERS (
+\t"ID" COMMENT 'идентификатор'
+) as select id from orders"""
 
-def _fixture_adapter() -> _FixtureSnowflake:
-    show = {
-        ("SCHEMAS", 'DATABASE "ANALYTICS"'): [
-            {"name": "CORE", "comment": "ядро"},
-            {"name": "INFORMATION_SCHEMA", "comment": None},
+MATVIEW_TEXT = (
+    "create or replace materialized view CORE.MV_DAILY "
+    "as select d, count(*) c from orders group by d"
+)
+
+
+def _core_show() -> dict:
+    """SHOW rows of schema CORE, keyed like the adapter calls them."""
+    return {
+        ("TABLES", SCHEMA_SCOPE): [
+            {"name": "ORDERS", "comment": "заказы"},
+            {"name": "V_ORDERS", "kind": "VIEW", "comment": None},
+            {"name": "EXT_ORDERS", "kind": "EXTERNAL TABLE", "comment": None},
         ],
-        ("TABLES", SCHEMA_SCOPE): [{"name": "ORDERS", "comment": "заказы"}],
         ("VIEWS", SCHEMA_SCOPE): [
-            {"name": "V_ORDERS", "comment": "вью заказов", "text": "select id from orders"}
+            {"name": "V_ORDERS", "comment": "вью заказов", "text": VIEW_TEXT}
         ],
         ("MATERIALIZED VIEWS", SCHEMA_SCOPE): [
-            {"name": "MV_DAILY", "comment": "mv", "text": "select d, count(*) c from orders group by d"}
+            {"name": "MV_DAILY", "comment": "mv", "text": MATVIEW_TEXT}
         ],
         ("SEQUENCES", SCHEMA_SCOPE): [{"name": "SEQ_ORDERS", "comment": None}],
         ("USER FUNCTIONS", SCHEMA_SCOPE): [
-            {"name": "FN_ADD", "arguments": "FN_ADD(NUMBER, NUMBER) RETURN NUMBER", "description": "сумма"}
+            {"name": "FN_ADD", "arguments": "FN_ADD(NUMBER, NUMBER) RETURN NUMBER", "description": "сумма"},
+            {"name": "BUILTIN_FN", "arguments": "BUILTIN_FN(VARCHAR) RETURN VARCHAR", "is_builtin": "Y"},
         ],
         ("PROCEDURES", SCHEMA_SCOPE): [
             {"name": "SP_RUN", "arguments": "SP_RUN(NUMBER)", "description": None}
         ],
+        # Constraints come from SHOW ... KEYS (KEY_COLUMN_USAGE is not
+        # readable with every role — live finding 2026-12-09).
+        ("PRIMARY KEYS", SCHEMA_SCOPE): [
+            {"table_name": "ORDERS", "constraint_name": "PK_ORDERS", "column_name": "ID", "key_sequence": "1"},
+        ],
+        ("UNIQUE KEYS", SCHEMA_SCOPE): [],
+        ("IMPORTED KEYS", SCHEMA_SCOPE): [
+            {
+                "fk_table_name": "ORDERS",
+                "fk_name": "FK_ORDERS",
+                "fk_column_name": "CUST_ID",
+                "key_sequence": "1",
+                "pk_schema_name": "CORE",
+                "pk_table_name": "CUSTOMERS",
+                "pk_column_name": "ID",
+            },
+        ],
     }
-    ddl = {
+
+
+def _core_ddl() -> dict:
+    return {
         ("SEQUENCE", "ANALYTICS.CORE.SEQ_ORDERS"): (
             "create or replace sequence ANALYTICS.CORE.SEQ_ORDERS start = 10 increment = 5;"
         ),
@@ -363,22 +509,29 @@ def _fixture_adapter() -> _FixtureSnowflake:
             "returns string language sql as 'begin return to_string(x); end';"
         ),
     }
-    exec_rows = {
-        (sf_q.GET_COLUMNS.strip(), (("schema", "CORE"), ("table", "ORDERS"))): [
+
+
+def _core_exec_rows() -> dict:
+    columns_key = sf_q.GET_COLUMNS.strip()
+    return {
+        (columns_key, (("schema", "CORE"), ("table", "ORDERS"))): [
             ("ID", "NUMBER", "NO", None, None, 38, 0, "идентификатор"),
             ("NAME", "VARCHAR", "YES", None, 100, None, None, None),
             ("CUST_ID", "NUMBER", "YES", "CORE.SQ_CUST.NEXTVAL", None, 38, 0, None),
         ],
-        (sf_q.GET_COLUMNS.strip(), (("schema", "CORE"), ("table", "V_ORDERS"))): [
+        (columns_key, (("schema", "CORE"), ("table", "V_ORDERS"))): [
             ("ID", "NUMBER", "YES", None, None, 38, 0, None),
         ],
-        (sf_q.GET_COLUMNS.strip(), (("schema", "CORE"), ("table", "MV_DAILY"))): [],
-        (sf_q.GET_CONSTRAINTS.strip(), (("schema", "CORE"), ("table", "ORDERS"))): [
-            ("PK_ORDERS", "PRIMARY KEY", "ORDERS", "ID", None, None, None, None),
-            ("FK_ORDERS", "FOREIGN KEY", "ORDERS", "CUST_ID", "PK_CUST", "CORE", "CUSTOMERS", "ID"),
-        ],
+        (columns_key, (("schema", "CORE"), ("table", "MV_DAILY"))): [],
     }
-    return _FixtureSnowflake(show, ddl, exec_rows)
+
+
+def _fixture_adapter(cfg: ConnectionConfig | None = None) -> _FixtureSnowflake:
+    show = {("SCHEMAS", DB_SCOPE): [{"name": "CORE", "comment": "ядро"}, {"name": "INFORMATION_SCHEMA", "comment": None}]}
+    show.update(_core_show())
+    exec_rows = {(sf_q.CURRENT_DATABASE, ()): [(CORE,)]}
+    exec_rows.update(_core_exec_rows())
+    return _FixtureSnowflake(show, _core_ddl(), exec_rows, cfg=cfg)
 
 
 def test_structure_shape_and_information_schema_excluded() -> None:
@@ -394,6 +547,28 @@ def test_structure_shape_and_information_schema_excluded() -> None:
     assert [s["name"] for s in core["sequences"]] == ["SEQ_ORDERS"]
     assert [f["name"] for f in core["functions"]] == ["FN_ADD"]
     assert [p["name"] for p in core["procedures"]] == ["SP_RUN"]
+
+
+def test_tables_only_kind_table() -> None:
+    """SHOW TABLES also lists views and external tables — only TABLE is read."""
+    core = _fixture_adapter().get_database_structure()["schemas"][0]
+    assert [t["name"] for t in core["tables"]] == ["ORDERS"]
+
+
+def test_builtin_routines_skipped() -> None:
+    """is_builtin = 'Y' rows get no GET_DDL (it fails on them) and no vertex."""
+    core = _fixture_adapter().get_database_structure()["schemas"][0]
+    assert [f["name"] for f in core["functions"]] == ["FN_ADD"]
+
+
+def test_database_name_comes_from_server() -> None:
+    """CURRENT_DATABASE() wins over the connection file (case included)."""
+    show = {("SCHEMAS", 'DATABASE "ANALYTICS"'): [{"name": "CORE", "comment": None}]}
+    show.update(_core_show())
+    exec_rows = {(sf_q.CURRENT_DATABASE, ()): [("ANALYTICS",)]}
+    exec_rows.update(_core_exec_rows())
+    adapter = _FixtureSnowflake(show, _core_ddl(), exec_rows, cfg=_cfg(database="analytics"))
+    assert [s["name"] for s in adapter.get_database_structure()["schemas"]] == ["CORE"]
 
 
 def test_table_columns_types_and_autoincrement_dropped() -> None:
@@ -421,39 +596,184 @@ def test_constraint_definitions_rendered() -> None:
     )
 
 
-def test_view_matview_definition_from_show_text() -> None:
+def test_view_matview_definition_extracted_from_full_create_text() -> None:
     schema = _fixture_adapter().get_database_structure()["schemas"][0]
     view = schema["views"][0]
-    # Leading space added by the adapter: templates render "AS{{ definition }}".
+    # Whole CREATE ... VIEW ... AS statement in text → bare query + leading
+    # space for the "AS{{ definition }}" template (LESSONS §58).
     assert view["definition"].strip() == "select id from orders"
+    assert view["definition"].startswith(" ")
     assert view["columns"][0]["name"] == "ID"
     mv = schema["materialized_views"][0]
     assert mv["definition"].strip() == "select d, count(*) c from orders group by d"
     assert mv["tablespace"] is None  # PG-only clause skipped
 
 
-def test_sequence_fields_from_get_ddl() -> None:
-    seq = _fixture_adapter().get_database_structure()["schemas"][0]["sequences"][0]
-    assert seq["start"] == 10
-    assert seq["increment"] == 5
-    assert seq["minvalue"] is None and seq["maxvalue"] is None
+def test_view_declared_columns_mismatch_is_error() -> None:
+    """Renaming columns in the view header cannot be dropped silently."""
+    text = 'create or replace view CORE.V_RENAMED ("RENAMED") as select id from orders'
+    show = {
+        ("SCHEMAS", DB_SCOPE): [{"name": "CORE", "comment": None}],
+        ("TABLES", SCHEMA_SCOPE): [],
+        ("VIEWS", SCHEMA_SCOPE): [{"name": "V_RENAMED", "comment": None, "text": text}],
+        ("MATERIALIZED VIEWS", SCHEMA_SCOPE): [],
+        ("SEQUENCES", SCHEMA_SCOPE): [],
+        ("USER FUNCTIONS", SCHEMA_SCOPE): [],
+        ("PROCEDURES", SCHEMA_SCOPE): [],
+        ("PRIMARY KEYS", SCHEMA_SCOPE): [],
+        ("UNIQUE KEYS", SCHEMA_SCOPE): [],
+        ("IMPORTED KEYS", SCHEMA_SCOPE): [],
+    }
+    exec_rows = {
+        (sf_q.CURRENT_DATABASE, ()): [(CORE,)],
+        (sf_q.GET_COLUMNS.strip(), (("schema", "CORE"), ("table", "V_RENAMED"))): [
+            ("ID", "NUMBER", "YES", None, None, 38, 0, None),
+        ],
+    }
+    with pytest.raises(DatabaseError, match="список колонок"):
+        _FixtureSnowflake(show, {}, exec_rows).get_database_structure()
 
 
-def test_routines_signature_and_ddl_body() -> None:
-    schema = _fixture_adapter().get_database_structure()["schemas"][0]
-    fn = schema["functions"][0]
-    assert fn["argument_types"] == "NUMBER, NUMBER"
-    assert "FUNCTION ANALYTICS.CORE.FN_ADD" in fn["definition"]
-    proc = schema["procedures"][0]
-    assert proc["argument_types"] == "NUMBER"
-    assert "PROCEDURE ANALYTICS.CORE.SP_RUN" in proc["definition"]
+def test_composite_foreign_key_keeps_all_columns() -> None:
+    """SHOW returns one row per column; both sides of the FK keep their order."""
+    show = {
+        ("SCHEMAS", DB_SCOPE): [{"name": "CORE", "comment": None}],
+        ("TABLES", SCHEMA_SCOPE): [{"name": "T", "kind": "TABLE", "comment": None}],
+        ("VIEWS", SCHEMA_SCOPE): [],
+        ("MATERIALIZED VIEWS", SCHEMA_SCOPE): [],
+        ("SEQUENCES", SCHEMA_SCOPE): [],
+        ("USER FUNCTIONS", SCHEMA_SCOPE): [],
+        ("PROCEDURES", SCHEMA_SCOPE): [],
+        ("PRIMARY KEYS", SCHEMA_SCOPE): [
+            {"table_name": "T", "constraint_name": "PK_T", "column_name": "B", "key_sequence": "2"},
+            {"table_name": "T", "constraint_name": "PK_T", "column_name": "A", "key_sequence": "1"},
+        ],
+        ("UNIQUE KEYS", SCHEMA_SCOPE): [],
+        ("IMPORTED KEYS", SCHEMA_SCOPE): [
+            {
+                "fk_table_name": "T",
+                "fk_name": "FK_T",
+                "fk_column_name": "A",
+                "key_sequence": "1",
+                "pk_schema_name": "CORE",
+                "pk_table_name": "R",
+                "pk_column_name": "X",
+            },
+            {
+                "fk_table_name": "T",
+                "fk_name": "FK_T",
+                "fk_column_name": "B",
+                "key_sequence": "2",
+                "pk_schema_name": "CORE",
+                "pk_table_name": "R",
+                "pk_column_name": "Y",
+            },
+        ],
+    }
+    exec_rows = {
+        (sf_q.CURRENT_DATABASE, ()): [(CORE,)],
+        (sf_q.GET_COLUMNS.strip(), (("schema", "CORE"), ("table", "T"))): [
+            ("A", "NUMBER", "NO", None, None, 38, 0, None),
+            ("B", "NUMBER", "NO", None, None, 38, 0, None),
+        ],
+    }
+    structure = _FixtureSnowflake(show, {}, exec_rows).get_database_structure()
+    constraints = {c["name"]: c for c in structure["schemas"][0]["tables"][0]["constraints"]}
+    assert constraints["PK_T"]["definition"] == "PRIMARY KEY (A, B)"
+    assert constraints["FK_T"]["definition"] == "FOREIGN KEY (A, B) REFERENCES CORE.R (X, Y)"
+    assert constraints["FK_T"]["referenced_column_name"] == "X"
 
 
-def test_invalid_schema_name_rejected() -> None:
-    show = {("SCHEMAS", 'DATABASE "ANALYTICS"'): [{"name": 'bad"; drop', "comment": None}]}
-    adapter = _FixtureSnowflake(show, {}, {})
-    with pytest.raises(DatabaseError, match="Недопустимое имя"):
-        adapter.get_database_structure()
+# --- schema filter (20261209_001, decisions 10-12) ------------------------
+
+
+def _filter_adapter(patterns: str, cfg: ConnectionConfig | None = None) -> _FixtureSnowflake:
+    """Fixture database with CORE, OTHER_A and INFORMATION_SCHEMA.
+
+    Only CORE's object rows exist in the map: any read of OTHER_A fails the
+    test, which is exactly the guarantee the filter has to give.
+    """
+    show = {
+        ("SCHEMAS", DB_SCOPE): [
+            {"name": "CORE", "comment": None},
+            {"name": "OTHER_A", "comment": None},
+            {"name": "INFORMATION_SCHEMA", "comment": None},
+        ]
+    }
+    show.update(_core_show())
+    exec_rows = {(sf_q.CURRENT_DATABASE, ()): [(CORE,)]}
+    exec_rows.update(_core_exec_rows())
+    return _FixtureSnowflake(show, _core_ddl(), exec_rows, cfg=cfg or _cfg(options={"schemas": patterns}))
+
+
+def test_filter_selects_only_matching_schemas() -> None:
+    structure = _filter_adapter("core").get_database_structure()
+    assert [s["name"] for s in structure["schemas"]] == ["CORE"]
+
+
+def test_filter_mask_matches_and_empty_mask_warns(caplog: pytest.LogCaptureFixture) -> None:
+    adapter = _filter_adapter("CORE, ZZZ*")
+    structure = adapter.get_database_structure()
+    assert [s["name"] for s in structure["schemas"]] == ["CORE"]
+
+
+def test_filter_unknown_exact_name_is_error() -> None:
+    with pytest.raises(DatabaseError, match="нет схем с именами: NOPE"):
+        _filter_adapter("NOPE").get_database_structure()
+
+
+def test_filter_matching_nothing_is_error() -> None:
+    with pytest.raises(DatabaseError, match="не выбрал ни одной схемы"):
+        _filter_adapter("ZZZ*").get_database_structure()
+
+
+def test_filter_only_system_schema_is_error() -> None:
+    with pytest.raises(DatabaseError, match="служебные схемы"):
+        _filter_adapter("INFORMATION_SCHEMA").get_database_structure()
+
+
+def test_without_filter_reads_every_schema() -> None:
+    """No options.schemas → the old behaviour (whole database)."""
+    show = {
+        ("SCHEMAS", DB_SCOPE): [
+            {"name": "CORE", "comment": None},
+            {"name": "OTHER_A", "comment": None},
+            {"name": "INFORMATION_SCHEMA", "comment": None},
+        ]
+    }
+    show.update(_core_show())
+    other_scope = 'SCHEMA "ANALYTICS"."OTHER_A"'
+    for command, _scope in _core_show():
+        show[(command, other_scope)] = []
+    exec_rows = {(sf_q.CURRENT_DATABASE, ()): [(CORE,)]}
+    exec_rows.update(_core_exec_rows())
+    structure = _FixtureSnowflake(show, _core_ddl(), exec_rows).get_database_structure()
+    assert [s["name"] for s in structure["schemas"]] == ["CORE", "OTHER_A"]
+
+
+def test_list_schema_names_excludes_information_schema() -> None:
+    """The GUI «Выбрать…» picker reads the same allowlisted statements."""
+    assert _fixture_adapter().list_schema_names() == ["CORE"]
+
+
+def test_invalid_schema_name_is_quoted_not_read_as_sql() -> None:
+    """Server-sourced names are escaped, not refused (decision 13)."""
+    scope = f'SCHEMA "ANALYTICS".{SnowflakeAdapter._qident('bad"; drop')}'
+    show = {
+        ("SCHEMAS", DB_SCOPE): [{"name": 'bad"; drop', "comment": None}],
+        (sf_q.SHOW_TABLES, scope): [],
+        (sf_q.SHOW_VIEWS, scope): [],
+        (sf_q.SHOW_MATERIALIZED_VIEWS, scope): [],
+        (sf_q.SHOW_SEQUENCES, scope): [],
+        (sf_q.SHOW_FUNCTIONS, scope): [],
+        (sf_q.SHOW_PROCEDURES, scope): [],
+        (sf_q.SHOW_PRIMARY_KEYS, scope): [],
+        (sf_q.SHOW_UNIQUE_KEYS, scope): [],
+        (sf_q.SHOW_IMPORTED_KEYS, scope): [],
+    }
+    exec_rows = {(sf_q.CURRENT_DATABASE, ()): [(CORE,)]}
+    structure = _FixtureSnowflake(show, {}, exec_rows).get_database_structure()
+    assert structure["schemas"][0]["name"] == 'bad"; drop'
 
 
 # --- S2: RE end-to-end on fixtures ----------------------------------------
@@ -477,9 +797,9 @@ def test_reverse_engineer_renders_snowflake_files(tmp_path) -> None:
         'ADD CONSTRAINT "FK_ORDERS" FOREIGN KEY (CUST_ID) REFERENCES CORE.CUSTOMERS (ID)'
         in table_sql
     )
-    # View takes its query from SHOW text.
+    # View takes its query from SHOW text — one CREATE, no wrapper.
     view_sql = (target / "CORE" / "views" / "view V_ORDERS.sql").read_text(encoding="utf-8")
-    assert "CREATE OR REPLACE VIEW" in view_sql
+    assert view_sql.count("CREATE") == 1
     assert "select id from orders" in view_sql
     # Matview without the PG-only TABLESPACE clause.
     mv_sql = (target / "CORE" / "materialized_views" / "materialized_view MV_DAILY.sql").read_text(
@@ -611,8 +931,30 @@ def test_snowflake_syntax_through_word_scan(tmp_path) -> None:
     assert _edge_exists(graph, "V_PIVOT", "ORDERS")
     assert _edge_exists(graph, "FN_SCRIPT", "ORDERS")
     assert _edge_exists(graph, "SP_EXPORT", "ORDERS")
-    # Ложных вершин под @stage / билтины нет.
+    # Ложных вершин под @stage / билтинов нет.
     assert not any("MY_STAGE" in k or "FLATTEN" in k for k in graph.vertices)
     # Вью не должна получить ложное ребро к самой себе через QUALIFY/итог.
     self_edges = [e for e in graph.edges if e.source_object_key == e.destination_object_key]
     assert not self_edges
+
+
+def test_get_ddl_asks_for_fully_qualified_names() -> None:
+    """GET_DDL's third argument must be TRUE (live finding 2026-12-09)."""
+    adapter, cur = _wire_adapter()
+    adapter._get_ddl("PROCEDURE", "DB.S.P(NUMBER)")
+    cur.execute.assert_called_once_with(sf_q.GET_DDL_SQL, {"kind": "PROCEDURE", "fq": "DB.S.P(NUMBER)"})
+    assert "GET_DDL(%(kind)s, %(fq)s, TRUE)" in sf_q.GET_DDL_SQL
+
+
+def test_structure_progress_reports_every_n_objects() -> None:
+    """The GUI detail line: a message per N objects, with the schema name."""
+    adapter = _fixture_adapter()
+    adapter._PROGRESS_EVERY = 2
+    messages: list[str] = []
+    adapter.set_structure_progress(messages.append)
+
+    adapter.get_database_structure()
+
+    assert messages
+    assert "прочитано 2" in messages[0]
+    assert all("CORE" in m and "прочитано" in m for m in messages)

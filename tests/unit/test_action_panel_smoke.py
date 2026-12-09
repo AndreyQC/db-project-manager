@@ -376,3 +376,113 @@ def test_reset_dialog_settings_roundtrip(qapp, tmp_path):
     s = dlg.settings()
     assert s.dry_run is True
     assert s.confirm_understands_risk is True
+
+
+def test_reverse_engineer_dialog_roundtrips_schemas(qapp, tmp_path):
+    """The schema filter field survives settings() (task 20261209_001)."""
+    dlg = ReverseEngineerDialog(
+        ConnectionStore(tmp_path), ReverseEngineerSettings(connection="qr", schemas="A, B*")
+    )
+    assert dlg.settings().schemas == "A, B*"
+
+
+# --- 20261209_001 S4a: schema picker dialog -------------------------------
+
+
+def test_schema_picker_checks_initial_patterns(qapp):
+    from db_project_manager.presentation.gui.actions.dialogs import SchemaPickerDialog
+
+    dlg = SchemaPickerDialog(None, "cor*", names=["CORE", "OTHER"])
+    assert dlg.selected_text() == "CORE"
+
+
+def test_schema_picker_empty_initial_selects_nothing(qapp):
+    """Empty selection = all schemas (the action dialog receives an empty field)."""
+    from db_project_manager.presentation.gui.actions.dialogs import SchemaPickerDialog
+
+    dlg = SchemaPickerDialog(None, "", names=["CORE", "OTHER"])
+    assert dlg.selected_text() == ""
+
+
+def test_schema_picker_search_filters_items(qapp):
+    from db_project_manager.presentation.gui.actions.dialogs import SchemaPickerDialog
+
+    dlg = SchemaPickerDialog(None, "", names=["CORE", "OTHER"])
+    dlg._search.setText("oth")
+    assert dlg._list.item(0).isHidden()
+    assert not dlg._list.item(1).isHidden()
+
+
+def test_detail_switches_progress_bar_to_busy(qapp, tmp_path, monkeypatch):
+    """Per-object detail: log line + indeterminate (busy) bar (20261209_001)."""
+    from db_project_manager.presentation.gui.main_window import MainWindow
+
+    monkeypatch.chdir(tmp_path)
+    window = MainWindow(cfg=CFG())
+    window.progress_bar.setRange(0, 5)
+    window.progress_bar.setValue(1)
+
+    window._on_detail("Snowflake: CIS_DMT_PER — прочитано 10 объектов")
+
+    assert window.progress_bar.maximum() == 0  # busy animation
+    assert "прочитано 10" in window.status_edit.toPlainText()
+
+
+# --- 20261209_002: capability warnings -------------------------------------
+
+
+def _conn_file(store: ConnectionStore, name: str, db_type: str) -> None:
+    path = store.path_for(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    port = 443 if db_type == "snowflake" else 5432
+    path.write_text(
+        f"host: h\nport: {port}\ndatabase: DB\nusername: u\npassword: ''\ntype: {db_type}\n",
+        encoding="utf-8",
+    )
+
+
+def test_deploy_validate_dialog_warns_for_snowflake(qapp, tmp_path):
+    store = ConnectionStore(tmp_path / "connections")
+    _conn_file(store, "sf", "snowflake")
+    dlg = DeployValidateDialog(store, DeployValidateSettings(connection="sf"))
+    assert dlg._capability_labels
+    assert "не реализована" in dlg._capability_labels[0].text()
+    assert "snowflake" in dlg._capability_labels[0].text()
+
+
+def test_deploy_validate_dialog_no_warning_for_postgres(qapp, tmp_path):
+    store = ConnectionStore(tmp_path / "connections")
+    _conn_file(store, "pg", "postgres")
+    dlg = DeployValidateDialog(store, DeployValidateSettings(connection="pg"))
+    assert dlg._capability_labels[0].text() == ""
+
+
+def test_deploy_reset_dialog_warns_for_snowflake(qapp, tmp_path):
+    store = ConnectionStore(tmp_path / "connections")
+    _conn_file(store, "sf", "snowflake")
+    dlg = DeployResetDialog(store, DeployResetSettings(target_connection="sf"))
+    assert "deploy reset" in dlg._capability_labels[0].text()
+
+
+def test_execute_warns_and_does_not_start_worker(qapp, tmp_path, monkeypatch):
+    """The pre-flight fires before the worker is built — no connection is opened."""
+    from db_project_manager.presentation.gui.main_window import MainWindow
+
+    monkeypatch.chdir(tmp_path)
+    store = ConnectionStore(tmp_path / "connections")
+    _conn_file(store, "sf", "snowflake")
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "db_project_manager.presentation.gui.main_window.QMessageBox.warning",
+        lambda *args, **kwargs: warnings.append(str(args[-1])) or None,
+    )
+
+    window = MainWindow(cfg=CFG())
+    window.store = store
+    settings = DeployValidateSettings(codebase_dir=str(tmp_path), connection="sf")
+
+    window._on_execute("deploy_validate", settings)
+
+    assert warnings and "не реализована" in warnings[0]
+    assert not window._active_workers, "worker must not start for an unsupported engine"

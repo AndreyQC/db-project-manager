@@ -36,6 +36,7 @@ from typing import Mapping
 
 from loguru import logger
 
+from db_project_manager.application.capabilities import require_capability
 from db_project_manager.application.compare_service import (
     DIFF_REPORT_FILENAME,
     CompareError,
@@ -63,6 +64,7 @@ from db_project_manager.application.script_runner import (
 )
 from db_project_manager.domain.connection import ConnectionConfig
 from db_project_manager.domain.delta import DeltaPlan, OperationClass
+from db_project_manager.infrastructure.database.base import CAP_DEPLOY
 from db_project_manager.domain.diff import DiffReport, DiffStatus, SnapshotSourceKind
 from db_project_manager.domain.safety import (
     DataPresence,
@@ -155,6 +157,7 @@ class DeployApplyService:
         by the caller) layered over the codebase's ``dbpm.params.yaml``
         (20261027_001).
         """
+        require_capability(target_cfg, CAP_DEPLOY, "deploy plan")
         values = effective_params(codebase_dir, params)
         return self._run_pipeline(
             target_cfg, codebase_dir, output_dir,
@@ -182,7 +185,13 @@ class DeployApplyService:
         ``None`` = defaults from the codebase's ``dbpm.params.yaml``. The same
         values drive the compare snapshot, the delta plan and the artifacts,
         so the applied SQL matches the plan exactly.
+
+        A read-only connection is refused before any work (task 20261209_001);
+        an engine without deploy is refused even earlier (20261209_002).
         """
+        require_capability(target_cfg, CAP_DEPLOY, "deploy apply")
+        if refusal := target_cfg.read_only_refusal("deploy apply"):
+            raise DeployError(refusal)
         codebase_dir = Path(codebase_dir)
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)

@@ -14,6 +14,7 @@ from PySide6.QtCore import QObject, QRunnable, Signal
 from db_project_manager.application.reverse_engineer import (
     ReverseEngineerError,
     build_default_service,
+    fetch_schema_names,
 )
 from db_project_manager.domain.connection import ConnectionConfig
 from db_project_manager.infrastructure.deploy.canonical_ddl import DEFAULT_SERVICE_SCHEMA
@@ -23,6 +24,7 @@ from db_project_manager.infrastructure.files.run_naming import create_run_dir
 class WorkerSignals(QObject):
     progress = Signal(str, int, int)  # message, current, total
     status = Signal(str)
+    detail = Signal(str)  # fine-grained progress (one line per N objects)
     error = Signal(str)
     finished = Signal(object)  # result (Path) or None on error
 
@@ -30,10 +32,13 @@ class WorkerSignals(QObject):
 class ReverseEngineerWorker(QRunnable):
     """Run reverse engineering off the UI thread."""
 
-    def __init__(self, conn_cfg: ConnectionConfig, output_dir: str | Path) -> None:
+    def __init__(
+        self, conn_cfg: ConnectionConfig, output_dir: str | Path, schemas: str = ""
+    ) -> None:
         super().__init__()
         self.conn_cfg = conn_cfg
         self.output_dir = Path(output_dir)
+        self.schemas = schemas
         self.signals = WorkerSignals()
 
     def run(self) -> None:  # noqa: C901 (Qt entrypoint)
@@ -44,7 +49,13 @@ class ReverseEngineerWorker(QRunnable):
             self.signals.status.emit(message)
 
         try:
-            result = service.run(self.conn_cfg, self.output_dir, progress=progress)
+            result = service.run(
+                self.conn_cfg,
+                self.output_dir,
+                progress=progress,
+                schemas=self.schemas or None,
+                detail=self.signals.detail.emit,
+            )
             self.signals.status.emit(f"Готово: {result}")
             self.signals.finished.emit(result)
         except ReverseEngineerError as e:
@@ -53,6 +64,28 @@ class ReverseEngineerWorker(QRunnable):
         except Exception as e:  # noqa: BLE001
             self.signals.error.emit(f"Непредвиденная ошибка: {e}")
             self.signals.finished.emit(None)
+
+
+class SchemaListWorker(QRunnable):
+    """Load the connection's schema names (GUI «Выбрать…») off the UI thread."""
+
+    class Signals(QObject):
+        loaded = Signal(object)  # list[str]
+        error = Signal(str)
+
+    def __init__(self, conn_cfg: ConnectionConfig, adapter_factory=None) -> None:
+        super().__init__()
+        self.conn_cfg = conn_cfg
+        self._adapter_factory = adapter_factory
+        self.signals = SchemaListWorker.Signals()
+
+    def run(self) -> None:
+        try:
+            names = fetch_schema_names(self.conn_cfg, adapter_factory=self._adapter_factory)
+        except Exception as e:  # noqa: BLE001 — any failure is shown in the picker
+            self.signals.error.emit(str(e))
+            return
+        self.signals.loaded.emit(names)
 
 
 class GraphBuildWorker(QRunnable):

@@ -1,6 +1,6 @@
 # db-project-manager
 
-Инструмент для работы со структурой баз данных (PostgreSQL/Greenplum; Snowflake/MSSQL/MySQL — в планах): чтение метаданных каталога, генерация дерева SQL-файлов (по одному на объект), построение графа зависимостей, валидация деплоя на пустую временную БД, и (в будущих фазах) миграции.
+Инструмент для работы со структурой баз данных (PostgreSQL/Greenplum; Snowflake — подключение и reverse-engineering, деплой в планах; MSSQL/MySQL — в планах): чтение метаданных каталога, генерация дерева SQL-файлов (по одному на объект), построение графа зависимостей, валидация деплоя на пустую временную БД, и (в будущих фазах) миграции.
 
 > Статус: Phase 15 — GUI deploy plan/apply + Plan Viewer готов: CLI-команды `deploy plan`/`deploy apply` (Phase 12) теперь доступны из GUI с preflight-warning, Plan Viewer для просмотра `plan.json` и цепочкой analyze → plan → apply.
 
@@ -20,6 +20,16 @@
 
 ### Phase 20 — Профайлинг таблиц (PG + GP)
 - **Собственный SQL-профайлер**: агрегаты считает сама БД (один скан на таблицу), наружу — только итоги. Отдельные генераторы для Postgres 18 и Greenplum 6 (сэмпл `random() < p`, ядро GP 6 = PG 9.4). JSON-профили без HTML. Opt-in через блок `profiling:` подключения; ANALYZE никогда не запускается.
+
+### Phase 21 — Snowflake (подключение + reverse-engineering)
+- **Подключение** создаётся в GUI (`db-pm-gui`): тип БД `snowflake`, порт 443. При этом типе диалог показывает **Warehouse**, **Schema**, **Role** (необязательные) и **Authenticator** — `External Browser Authenticator` (вход через браузер, пароль не нужен). Значения сохраняются в `options:` файла подключения и читаются CLI (`reverse-engineer --connection-file`).
+- **Кэш SSO-токена**: `client_store_temporary_credential` включён, но на проверенном аккаунте запись `id_token` в хранилище Windows не появляется — драйвер 3.18.1 открывает браузер при каждом connect (вход завершается быстро, пока жива сессия IdP). См. `LESSONS_LEARNED.md` §84.
+- **Reverse-engineering**: чтение структуры (таблицы с ограничениями, view, materialized view, sequence, функции, процедуры) через `SHOW … IN` + `INFORMATION_SCHEMA` + `GET_DDL`; ограничения — `SHOW PRIMARY / IMPORTED / UNIQUE KEYS` (не требуют прав на INFORMATION_SCHEMA и warehouse); запрос view извлекается из полного `CREATE … AS` в `text`; `GET_DDL` вызывается с `use_fully_qualified_names=TRUE` (имена процедур/функций — со схемой). Живой смоук 2026-12-09: 451 таблица (`CDS_DWH`), 266 view (`CIS_DSP_PER`), 30 процедур (`CIS_DMT_PER`; перегрузки — отдельные файлы), 451 PK, 10 852 DEFAULT, `graph validate` без циклов и висячих ссылок.
+- **Фильтр схем**: поле «Схемы» в диалоге «Создать проект базы» (имена и маски `*` / `?`, кнопка «Выбрать…» — список схем подключения в фоновом потоке) и ключ CLI `--schemas`. Действует только для СУБД с поддержкой фильтра (сейчас Snowflake); для остальных — отказ до подключения.
+- **Только чтение**: флаг `read_only: true` в подключении (чекбокс «Только чтение») блокирует `deploy validate/apply/reset`, `init-service-schema` и MCP `run_script` до подключения; адаптер отправляет только `SHOW` и читающие `SELECT` (белые списки, проверки в тестах).
+- **Неподдерживаемые действия**: матрица возможностей адаптера (`capabilities`) проверяется до подключения — GUI показывает предупреждение и не запускает действие, CLI печатает сообщение и выходит с кодом 2, MCP `deploy_*` возвращает `{"status": "rejected"}`.
+- **Не поддерживается**: команды `deploy …`, `profile`, `yaml generate`. Батч-чтение INFORMATION_SCHEMA — BACKLOG (полная база ~15+ минут); FK на живых данных DEV_CIS не встречались.
+- Драйвер ставится отдельно: `uv sync --extra snowflake`.
 
 ## Требования
 

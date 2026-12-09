@@ -11,6 +11,7 @@ import pytest
 from db_project_manager.application.reverse_engineer import (
     ReverseEngineerError,
     ReverseEngineerService,
+    fetch_schema_names,
 )
 from db_project_manager.domain.connection import ConnectionConfig
 from db_project_manager.domain.query import ExplainResult, QueryResult
@@ -337,3 +338,129 @@ def test_re_custom_service_schema_name(tmp_path) -> None:
 
     assert (out / "my_deploy" / "tables" / "schema_version.sql").is_file()
     assert not (out / "__deploy").is_dir()
+
+
+# --- schema filter (task 20261209_001) -------------------------------------
+
+
+class _RecordingAdapter(FakeAdapter):
+    """FakeAdapter that remembers the config it was connected with."""
+
+    supports_schema_filter = True
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.connected_cfg: ConnectionConfig | None = None
+
+    def connect(self, cfg: ConnectionConfig) -> None:
+        self.connected_cfg = cfg
+        super().connect(cfg)
+
+
+def test_schemas_filter_reaches_adapter_options(tmp_path) -> None:
+    adapter = _RecordingAdapter()
+    service = ReverseEngineerService(adapter_factory=lambda _cfg: adapter)
+
+    service.run(_cfg(), tmp_path, schemas="A, B*")
+
+    assert adapter.connected_cfg is not None
+    assert adapter.connected_cfg.options["schemas"] == "A, B*"
+
+
+def test_schemas_filter_does_not_mutate_caller_config(tmp_path) -> None:
+    adapter = _RecordingAdapter()
+    service = ReverseEngineerService(adapter_factory=lambda _cfg: adapter)
+    cfg = _cfg()
+
+    service.run(cfg, tmp_path, schemas="A")
+
+    assert "schemas" not in cfg.options
+
+
+def test_schemas_filter_unsupported_adapter_refused(tmp_path) -> None:
+    adapter = FakeAdapter()  # no supports_schema_filter — PG/GP/CH behaviour
+    service = ReverseEngineerService(adapter_factory=lambda _cfg: adapter)
+
+    with pytest.raises(ReverseEngineerError, match="Фильтр схем не поддерживается"):
+        service.run(_cfg(), tmp_path, schemas="A")
+    assert not adapter.connected
+
+
+def test_schemas_blank_is_noop(tmp_path) -> None:
+    adapter = _RecordingAdapter()
+    service = ReverseEngineerService(adapter_factory=lambda _cfg: adapter)
+
+    service.run(_cfg(), tmp_path, schemas="   ")
+
+    assert adapter.connected_cfg is not None
+    assert "schemas" not in adapter.connected_cfg.options
+
+
+def test_read_only_connection_allows_reverse_engineer(tmp_path) -> None:
+    """RE reads only — the read_only flag must not block it."""
+    adapter = _RecordingAdapter()
+    service = ReverseEngineerService(adapter_factory=lambda _cfg: adapter)
+
+    out = service.run(_cfg().model_copy(update={"read_only": True}), tmp_path)
+
+    assert (out / "dbpm.manifest.json").is_file()
+
+
+# --- symbol: GUI «Выбрать…» schema picker loader ---------------------------
+
+
+class _SchemaListAdapter(_RecordingAdapter):
+    """RecordingAdapter with a fixed schema list."""
+
+    def __init__(self, names: list[str]) -> None:
+        super().__init__()
+        self._names = names
+
+    def list_schema_names(self) -> list[str]:
+        return self._names
+
+
+def test_fetch_schema_names_reads_and_disconnects() -> None:
+    adapter = _SchemaListAdapter(["B", "A"])
+
+    names = fetch_schema_names(_cfg(), adapter_factory=lambda _cfg: adapter)
+
+    assert names == ["B", "A"]
+    assert adapter.connected and adapter.disconnected
+
+
+def test_fetch_schema_names_unsupported_engine() -> None:
+    adapter = FakeAdapter()  # no supports_schema_filter
+    with pytest.raises(ReverseEngineerError, match="фильтром схем"):
+        fetch_schema_names(_cfg(), adapter_factory=lambda _cfg: adapter)
+    assert not adapter.connected
+
+
+def test_fetch_schema_names_wraps_connect_error_and_disconnects() -> None:
+    adapter = _SchemaListAdapter([])
+    adapter._fail = True
+    with pytest.raises(ReverseEngineerError, match="connection refused"):
+        fetch_schema_names(_cfg(), adapter_factory=lambda _cfg: adapter)
+    assert adapter.disconnected
+
+
+def test_detail_callback_reaches_adapter(tmp_path) -> None:
+    """The service wires the GUI detail callback into the adapter's reporter."""
+
+    class _DetailAdapter(_RecordingAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.progress_callback = None
+
+        def set_structure_progress(self, callback) -> None:
+            self.progress_callback = callback
+
+    adapter = _DetailAdapter()
+    service = ReverseEngineerService(adapter_factory=lambda _cfg: adapter)
+    seen: list[str] = []
+
+    service.run(_cfg(), tmp_path, detail=seen.append)
+
+    assert adapter.progress_callback is not None
+    adapter.progress_callback("Snowflake: CORE — прочитано 10 объектов")
+    assert seen == ["Snowflake: CORE — прочитано 10 объектов"]

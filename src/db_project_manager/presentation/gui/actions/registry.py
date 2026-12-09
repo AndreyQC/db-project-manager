@@ -17,6 +17,11 @@ from PySide6.QtWidgets import QDialog, QWidget
 from PySide6.QtCore import QRunnable
 
 from db_project_manager.infrastructure.config.connection_store import ConnectionStore
+from db_project_manager.infrastructure.database.base import (
+    CAP_DEPLOY,
+    CAP_INIT_SERVICE_SCHEMA,
+    CAP_RESET,
+)
 
 from db_project_manager.presentation.gui.actions.cli import (
     build_cli_compare,
@@ -60,6 +65,13 @@ class ActionSpec:
     build_cli: Callable[[BaseModel, ConnectionStore], str]
     # Settings fields that must be non-empty before "Выполнить"
     required_fields: tuple[str, ...]
+    #: Engine capability this action needs (task 20261209_002). None = every
+    #: engine may run it. Checked before the worker starts, without connecting.
+    capability: str | None = None
+    #: User-facing action name for the capability warning ("deploy apply").
+    capability_action: str = ""
+    #: Settings field holding the connection name (checked against capability).
+    connection_field: str = ""
 
 
 def _make_reverse_engineer_dialog(store, settings, parent):
@@ -95,7 +107,9 @@ def _make_compare_dialog(store, settings, parent):
 def _make_reverse_engineer_worker(store, settings: ReverseEngineerSettings):
     from db_project_manager.presentation.gui.widgets.workers import ReverseEngineerWorker
 
-    return ReverseEngineerWorker(store.load_by_name(settings.connection), settings.output_dir)
+    return ReverseEngineerWorker(
+        store.load_by_name(settings.connection), settings.output_dir, schemas=settings.schemas
+    )
 
 
 def _make_deploy_validate_worker(store, settings: DeployValidateSettings):
@@ -281,7 +295,7 @@ def _make_deploy_reset_worker(store, settings: DeployResetSettings):
 ACTIONS: list[ActionSpec] = [
     ActionSpec(
         action_id="reverse_engineer",
-        title="Создать проект базы по подключению PG",
+        title="Создать проект базы по подключению",
         settings_model=ReverseEngineerSettings,
         make_dialog=_make_reverse_engineer_dialog,
         make_worker=_make_reverse_engineer_worker,
@@ -296,6 +310,9 @@ ACTIONS: list[ActionSpec] = [
         make_worker=_make_deploy_validate_worker,
         build_cli=build_cli_deploy_validate,
         required_fields=("codebase_dir", "connection"),
+        capability=CAP_DEPLOY,
+        capability_action="deploy validate",
+        connection_field="connection",
     ),
     ActionSpec(
         action_id="deploy_analyze",
@@ -350,6 +367,9 @@ ACTIONS: list[ActionSpec] = [
         make_worker=_make_deploy_plan_worker,
         build_cli=build_cli_deploy_plan,
         required_fields=("codebase_dir", "target_connection", "output_dir"),
+        capability=CAP_DEPLOY,
+        capability_action="deploy plan",
+        connection_field="target_connection",
     ),
     ActionSpec(
         action_id="deploy_apply",
@@ -359,6 +379,9 @@ ACTIONS: list[ActionSpec] = [
         make_worker=_make_deploy_apply_worker,
         build_cli=build_cli_deploy_apply,
         required_fields=("codebase_dir", "target_connection", "output_dir"),
+        capability=CAP_DEPLOY,
+        capability_action="deploy apply",
+        connection_field="target_connection",
     ),
     ActionSpec(
         action_id="deploy_init_service_schema",
@@ -368,6 +391,9 @@ ACTIONS: list[ActionSpec] = [
         make_worker=_make_deploy_init_service_schema_worker,
         build_cli=build_cli_deploy_init_service_schema,
         required_fields=("target_connection",),
+        capability=CAP_INIT_SERVICE_SCHEMA,
+        capability_action="deploy init-service-schema",
+        connection_field="target_connection",
     ),
     ActionSpec(
         action_id="deploy_reset",
@@ -377,6 +403,9 @@ ACTIONS: list[ActionSpec] = [
         make_worker=_make_deploy_reset_worker,
         build_cli=build_cli_deploy_reset,
         required_fields=("codebase_dir", "target_connection", "output_dir"),
+        capability=CAP_RESET,
+        capability_action="deploy reset",
+        connection_field="target_connection",
     ),
 ]
 

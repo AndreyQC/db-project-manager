@@ -27,6 +27,7 @@ from typing import Annotated, Optional
 
 import typer
 
+from db_project_manager.application.capabilities import CapabilityError
 from db_project_manager.application.deploy_apply_service import (
     DeployApplyError,
     DeployApplyRejected,
@@ -238,6 +239,9 @@ def profile(
     )
     try:
         profiles = service.profile_tables(connection, table_names)
+    except CapabilityError as e:
+        typer.secho(f"✗ {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from e
     except ProfilingError as e:
         typer.secho(f"Ошибка: {e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from e
@@ -274,6 +278,16 @@ def reverse_engineer(
         Optional[Path],
         typer.Option("--output", "-o", help="Output directory. Defaults to config paths.default_output_dir."),
     ] = None,
+    schemas: Annotated[
+        Optional[str],
+        typer.Option(
+            "--schemas",
+            help=(
+                "Только эти схемы: имена и маски * / ? через запятую (без учёта регистра). "
+                "Поддерживается Snowflake; для остальных СУБД — отказ до подключения."
+            ),
+        ),
+    ] = None,
     config: Annotated[
         Optional[Path],
         typer.Option("--config", help="Path to config.yaml. Defaults to ./config.yaml if present."),
@@ -291,7 +305,7 @@ def reverse_engineer(
 
     service = build_default_service()
     try:
-        result = service.run(conn_cfg, out_dir, progress=progress)
+        result = service.run(conn_cfg, out_dir, progress=progress, schemas=schemas)
     except ReverseEngineerError as e:
         typer.secho(f"Ошибка: {e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from e
@@ -612,6 +626,9 @@ def deploy_validate(
             progress=progress,
             params=param_values,
         )
+    except CapabilityError as e:
+        typer.secho(f"✗ {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from e
     except DeployPermissionError as e:
         typer.secho(f"✗ Нет прав: {e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from e
@@ -762,6 +779,9 @@ def deploy_init_service_schema(
 
     try:
         result = initializer.run(conn_cfg, progress=progress)
+    except CapabilityError as e:
+        typer.secho(f"✗ {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from e
     except ServiceSchemaInitializerError as e:
         typer.secho(
             f"✗ Init-service-schema: {e}",
@@ -847,6 +867,9 @@ def deploy_plan(
             include_drops=include_drops, progress=progress,
             params=param_values,
         )
+    except CapabilityError as e:
+        typer.secho(f"✗ {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from e
     except DeployApplyRejected as e:
         typer.secho(f"✗ Plan отклонён: {e}", fg=typer.colors.RED, err=True)
         typer.secho(f"Артефакты прогона (diff/safety-отчёты): {run_dir}", err=True)
@@ -949,6 +972,9 @@ def deploy_apply(
             progress=progress,
             params=param_values,
         )
+    except CapabilityError as e:
+        typer.secho(f"✗ {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from e
     except DeployApplyRejected as e:
         typer.secho(f"✗ Apply отклонён: {e}", fg=typer.colors.RED, err=True)
         typer.secho(f"Артефакты прогона (diff/safety-отчёты): {run_dir}", err=True)
@@ -1019,6 +1045,9 @@ def deploy_reset(
 
     try:
         plan = service.collect(directory, conn_cfg)
+    except CapabilityError as e:
+        typer.secho(f"✗ {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from e
     except SchemaResetRejected as e:
         typer.secho(f"✗ Reset отклонён: {e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from e
@@ -1065,6 +1094,9 @@ def deploy_reset(
 
     try:
         result = service.execute(plan, run_dir, dry_run=dry_run, progress=progress)
+    except CapabilityError as e:
+        typer.secho(f"✗ {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from e
     except SchemaResetRejected as e:
         typer.secho(f"✗ Reset отклонён: {e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from e
