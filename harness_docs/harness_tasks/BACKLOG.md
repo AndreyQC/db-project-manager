@@ -1174,3 +1174,40 @@ LESSONS §42: сильные ссылки на worker, bound-метод в `conn
 SAML-входе на этом аккаунте (настройки IdP/`client_store_temporary_credential`).
 
 **Триггер:** первый неинтерактивный сценарий (CI/MCP) с Snowflake.
+
+## P2. object_key: префикс каталога должен зависеть от СУБД (pg_/gp_/sf_/ch_/mssql_)
+
+**Контекст (2026-12-09, live-смоук Snowflake):** все autodoc-заголовки
+Snowflake-кодовой базы содержат `object_key: pg_database/DEV_CIS/...` —
+жёстко зашитый префикс PG. Ключ должен отражать СУБД: `pg_database`
+(PostgreSQL), `gp_database` (Greenplum), `sf_database` (Snowflake),
+`ch_database` (ClickHouse), `mssql_database` (MSSQL).
+
+**Где зашито / что затронуть:**
+- `infrastructure/sql/autodoc.py:113` — `_build_object_key`, литерал
+  `pg_database/`; префикс нужно передавать параметром через `build_autodoc`.
+- `infrastructure/sql/sql_generator.py` — `generate_scripts(...,
+  object_catalog=...)`: добавить `db_type`/`catalog_prefix`; вызовы в
+  `application/reverse_engineer.py` (у сервиса есть `conn_cfg.type`) и в
+  тестах.
+- `application/yaml_apply_service.py` (строки ~350, 380, 475, 520, 552) —
+  тот же литерал; префикс по `target_db_type`.
+- `infrastructure/diff/comparator.py:41` — разбор `pg_database/<catalog>/`
+  заменить на общий (`^[a-z]+_database/`), иначе compare/дельта перестанут
+  видеть каталог нового типа.
+- `domain/graph.py:47`, `infrastructure/sql/autodoc.py` (docstring) — примеры
+  в описаниях.
+
+**Совместимость:** `object_key` — часть идентичности в графе и дельте; старые
+кодовые базы с `pg_database/...` должны читаться без изменений (обратный
+разбор — по общему шаблону), новые не-PG базы получают свой префикс. Смена
+префикса меняет ключи — для затронутых кодовых баз нужна перегенерация
+(`reverse-engineer`), иначе compare увидит «всё добавлено/удалено».
+
+**Проверки:** юнит на каждый тип (`pg_database`, `gp_database`,
+`sf_database`, `ch_database`, `mssql_database`); compare PG↔PG без
+изменений; Snowflake RE → `sf_database/DEV_CIS/...`; yaml apply GP →
+`gp_database/...`.
+
+**Триггер:** ближайшая работа с не-PG кодовой базой (деплой или compare
+Snowflake), либо первый деплой Snowflake.
