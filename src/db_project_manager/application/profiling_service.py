@@ -20,10 +20,11 @@ from typing import Any
 
 from loguru import logger
 
+from db_project_manager.application.capabilities import require_capability
 from db_project_manager.application.mcp_service import ConnectionManager
 from db_project_manager.domain.connection import ConnectionConfig, ProfilingSettings
 from db_project_manager.domain.profiling import ColumnProfile, TableProfile
-from db_project_manager.infrastructure.database.base import DatabaseError
+from db_project_manager.infrastructure.database.base import CAP_PROFILE, DatabaseError
 from db_project_manager.infrastructure.profiling.base import (
     ColumnCategory,
     PERCENTILE_FRACTIONS,
@@ -68,6 +69,7 @@ class ProfilingService:
     def profile_tables(self, connection: str, tables: list[str]) -> list[TableProfile]:
         """Profile each ``schema.table``; opt-in gate fires before any query."""
         cfg = self._manager.load_config(connection)
+        require_capability(cfg, CAP_PROFILE, "profile")
         settings = cfg.profiling_settings
         if not settings.enabled:
             raise ProfilingError(

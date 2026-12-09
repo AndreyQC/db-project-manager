@@ -17,6 +17,7 @@ from typing import Any
 
 from loguru import logger
 
+from db_project_manager.application.capabilities import CapabilityError
 from db_project_manager.application.deploy_apply_service import (
     DeployApplyError,
     DeployApplyRejected,
@@ -259,6 +260,8 @@ class MCPToolBox:
                 Path(codebase_dir), cfg_conn, run_dir,
                 include_drops=include_drops, progress=progress,
             )
+        except CapabilityError as e:
+            return {"status": "rejected", "error": str(e), "artifacts_dir": str(run_dir)}
         except DeployApplyRejected as e:
             return {"status": "rejected", "error": str(e), "artifacts_dir": str(run_dir)}
         except DeployApplyError as e:
@@ -329,6 +332,8 @@ class MCPToolBox:
                 keep_rehearsal_db=keep_rehearsal_db,
                 progress=progress,
             )
+        except CapabilityError as e:
+            return {"status": "rejected", "error": str(e), "artifacts_dir": str(run_dir)}
         except DeployApplyRejected as e:
             return {"status": "rejected", "error": str(e), "artifacts_dir": str(run_dir)}
         except DeployApplyError as e:
@@ -375,6 +380,8 @@ class MCPToolBox:
                 for s in plan.schemas
             ]
             result = service.execute(plan, run_dir, dry_run=dry_run, progress=progress)
+        except CapabilityError as e:
+            return {"status": "rejected", "error": str(e)}
         except SchemaResetRejected as e:
             return {"status": "rejected", "error": str(e)}
         except SchemaResetError as e:

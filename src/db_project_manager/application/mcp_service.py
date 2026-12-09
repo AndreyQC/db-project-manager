@@ -22,10 +22,16 @@ from typing import Any
 
 from loguru import logger
 
+from db_project_manager.application.capabilities import require_capability
 from db_project_manager.domain.connection import ConnectionConfig
 from db_project_manager.domain.query import ExplainResult, QueryResult
 from db_project_manager.infrastructure.config.connection_store import ConnectionStore
-from db_project_manager.infrastructure.database.base import DatabaseAdapter, DatabaseError
+from db_project_manager.infrastructure.database.base import (
+    CAP_EXPLAIN,
+    CAP_WRITE_SCRIPT,
+    DatabaseAdapter,
+    DatabaseError,
+)
 from db_project_manager.infrastructure.database.registry import get_adapter
 from db_project_manager.infrastructure.sql.classify import classify_script, dialect_for
 
@@ -199,6 +205,7 @@ class MCPQueryService:
         timeout_s: int | None = None,
     ) -> ExplainResult:
         """Execution plan; ANALYZE additionally requires a read-only statement (MCP-3)."""
+        require_capability(conn.cfg, CAP_EXPLAIN, "explain")
         settings = conn.cfg.mcp_settings
         if analyze:
             self._require_single_read_only(conn.cfg, sql, what="explain analyze")
@@ -223,6 +230,7 @@ class MCPQueryService:
         ``confirm_destructive=True`` from the caller.
         """
         settings = conn.cfg.mcp_settings
+        require_capability(conn.cfg, CAP_WRITE_SCRIPT, "MCP run_script")
         # Task 20261209_001: a read-only connection refuses writes regardless
         # of the mcp.allow_writes flag.
         if refusal := conn.cfg.read_only_refusal("MCP run_script"):

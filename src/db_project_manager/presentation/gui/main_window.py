@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from db_project_manager.application.capabilities import CapabilityError, require_capability
 from db_project_manager.infrastructure.config.app_config import CFG, load_cfg
 from db_project_manager.infrastructure.config.connection_store import (
     ConnectionStore,
@@ -247,6 +248,11 @@ class MainWindow(QMainWindow):
     def _on_execute(self, action_id: str, settings: BaseModel) -> None:
         """Build the action's worker and run it on the thread pool."""
         spec = get_action(action_id)
+        warning = self._capability_warning(spec, settings)
+        if warning:
+            self._append_status(warning)
+            QMessageBox.warning(self, spec.title, warning)
+            return
         try:
             worker = spec.make_worker(self.store, settings)
         except ConnectionStoreError as e:
@@ -273,6 +279,28 @@ class MainWindow(QMainWindow):
         worker.signals.finished.connect(self._on_worker_finished)
         self._active_workers[worker.signals] = (worker, action_id, settings)
         self.thread_pool.start(worker)
+
+    def _capability_warning(self, spec, settings: BaseModel) -> str | None:
+        """Refusal text when the selected connection's engine cannot run ``spec``.
+
+        Runs before the worker is built and before any connection is opened
+        (task 20261209_002) — Snowflake SSO would otherwise start a browser
+        and only then fail.
+        """
+        if not spec.capability or not spec.connection_field:
+            return None
+        connection = getattr(settings, spec.connection_field, "") or ""
+        if not connection:
+            return None
+        try:
+            cfg = self.store.load_by_name(connection)
+        except Exception as e:  # noqa: BLE001 — surfaced as the warning text
+            return f"Не удалось загрузить подключение «{connection}»: {e}"
+        try:
+            require_capability(cfg, spec.capability, spec.capability_action or spec.action_id)
+        except CapabilityError as e:
+            return str(e)
+        return None
 
     def _on_worker_finished(self, result) -> None:
         entry = self._active_workers.pop(self.sender(), None)

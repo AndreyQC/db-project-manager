@@ -88,7 +88,12 @@ class ReverseEngineerService:
                 unchanged.
         """
         output_dir = Path(output_dir)
-        adapter = self._adapter_factory(conn_cfg)
+        # An unknown connection type fails in the registry: convert it to the
+        # service's own error so CLI shows a message instead of a traceback.
+        try:
+            adapter = self._adapter_factory(conn_cfg)
+        except DatabaseError as e:
+            raise ReverseEngineerError(str(e)) from e
         if detail is not None:
             setter = getattr(adapter, "set_structure_progress", None)
             if setter is not None:

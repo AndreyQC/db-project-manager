@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from db_project_manager.application.capabilities import CapabilityError
 from db_project_manager.application.profiling_service import (
     ProfilingError,
     ProfilingService,
@@ -189,12 +190,13 @@ def test_missing_table_raises() -> None:
 
 
 def test_unsupported_db_type_raises() -> None:
+    """Task 20261209_002: an engine without a profiler is refused before any query."""
     cfg = ConnectionConfig(
         host="h", database="d", username="u", type="mssql",
         profiling=ProfilingSettings(enabled=True),
     )
     service, _ = make_service(cfg)
-    with pytest.raises(ProfilingError, match="mssql"):
+    with pytest.raises(CapabilityError, match="mssql"):
         service.profile_tables("conn", ["dbo.t"])
 
 

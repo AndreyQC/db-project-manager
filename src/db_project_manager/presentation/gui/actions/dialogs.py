@@ -29,7 +29,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from db_project_manager.application.capabilities import CapabilityError, require_capability
 from db_project_manager.infrastructure.config.connection_store import ConnectionStore
+from db_project_manager.infrastructure.database.base import (
+    CAP_DEPLOY,
+    CAP_INIT_SERVICE_SCHEMA,
+    CAP_RESET,
+)
 from db_project_manager.infrastructure.database.snowflake.schema_filter import parse_schema_filter
 
 from db_project_manager.presentation.gui.actions.models import (
@@ -70,6 +76,13 @@ class BaseActionDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         self._form = QFormLayout(self)
+        #: Connection store of the combos (for capability warnings).
+        self._conn_store: ConnectionStore | None = None
+        #: Strong refs to capability refreshers (LESSONS §42: Qt keeps only a
+        #: weak ref to plain callables connected to signals).
+        self._capability_refreshers: list = []
+        #: Warning labels added by ``_add_capability_warning`` (for tests).
+        self._capability_labels: list[QLabel] = []
 
     def _add_buttons(self) -> None:
         """Append the OK/Cancel button box as the last row of the form."""
@@ -95,6 +108,42 @@ class BaseActionDialog(QDialog):
         self._form.addRow(caption, row)
         return edit
 
+    def _add_capability_warning(
+        self, combo: QComboBox, capability: str, action: str
+    ) -> QLabel:
+        """Warn under a connection combo when the engine lacks ``capability``.
+
+        The text appears as soon as an unsupported connection is selected
+        (task 20261209_002) — before "Выполнить" and without connecting.
+        """
+        label = QLabel()
+        label.setWordWrap(True)
+        label.setStyleSheet("color: #b06000;")
+
+        def refresh(*_args: object) -> None:
+            name = combo.currentText().strip()
+            if not name or self._conn_store is None:
+                label.setText("")
+                return
+            try:
+                cfg = self._conn_store.load_by_name(name)
+            except Exception:  # noqa: BLE001 — a broken file is reported on run
+                label.setText("")
+                return
+            try:
+                require_capability(cfg, capability, action)
+            except CapabilityError as e:
+                label.setText(str(e))
+            else:
+                label.setText("")
+
+        combo.currentTextChanged.connect(refresh)
+        self._capability_refreshers.append(refresh)
+        self._capability_labels.append(label)
+        refresh()
+        self._form.addRow(label)
+        return label
+
     def _browse_dir(self, edit: QLineEdit, caption: str) -> None:
         start = edit.text().strip() or str(Path.home())
         directory = QFileDialog.getExistingDirectory(self, caption, start)
@@ -114,6 +163,7 @@ class BaseActionDialog(QDialog):
         """
         combo = QComboBox()
         combo.setEditable(False)
+        self._conn_store = store
         if allow_empty:
             combo.addItem(CONNECTION_EMPTY_LABEL, userData="")
         for name in store.list_names():
@@ -314,6 +364,7 @@ class DeployValidateDialog(BaseActionDialog):
         self._codebase_dir = self._dir_row(settings.codebase_dir, "Каталог кодовой базы:")
         self._connection = self._connections_combo(store, settings.connection)
         self._form.addRow("Подключение (куда):", self._connection)
+        self._add_capability_warning(self._connection, CAP_DEPLOY, "deploy validate")
         self._prefix = QLineEdit(settings.prefix)
         self._prefix.setPlaceholderText("по умолчанию: имя каталога кодовой базы")
         self._form.addRow("Префикс имени БД:", self._prefix)
@@ -383,6 +434,9 @@ class DeployInitServiceSchemaDialog(BaseActionDialog):
         super().__init__("Init __deploy — настройки", parent)
         self._target_connection = self._connections_combo(store, settings.target_connection)
         self._form.addRow("Целевая БД (пустая или нет __deploy):", self._target_connection)
+        self._add_capability_warning(
+            self._target_connection, CAP_INIT_SERVICE_SCHEMA, "deploy init-service-schema"
+        )
         self._add_buttons()  # LESSONS §43 — last row of the form
 
     def settings(self) -> DeployInitServiceSchemaSettings:
@@ -595,6 +649,7 @@ class DeployPlanDialog(BaseActionDialog):
         self._codebase_dir = self._dir_row(settings.codebase_dir, "Каталог кодовой базы:")
         self._target_connection = self._connections_combo(store, settings.target_connection)
         self._form.addRow("Целевая БД (существует):", self._target_connection)
+        self._add_capability_warning(self._target_connection, CAP_DEPLOY, "deploy plan")
         self._output_dir = self._dir_row(
             settings.output_dir,
             "Каталог для артефактов:",
@@ -646,6 +701,7 @@ class DeployApplyDialog(BaseActionDialog):
         self._codebase_dir = self._dir_row(settings.codebase_dir, "Каталог кодовой базы:")
         self._target_connection = self._connections_combo(store, settings.target_connection)
         self._form.addRow("Целевая БД (существует):", self._target_connection)
+        self._add_capability_warning(self._target_connection, CAP_DEPLOY, "deploy apply")
         self._output_dir = self._dir_row(
             settings.output_dir,
             "Каталог для артефактов:",
@@ -740,6 +796,7 @@ class DeployResetDialog(BaseActionDialog):
         self._codebase_dir = self._dir_row(settings.codebase_dir, "Каталог кодовой базы:")
         self._target_connection = self._connections_combo(store, settings.target_connection)
         self._form.addRow("Целевая БД (дев/тест):", self._target_connection)
+        self._add_capability_warning(self._target_connection, CAP_RESET, "deploy reset")
         self._output_dir = self._dir_row(
             settings.output_dir,
             "Каталог для артефактов:",
