@@ -936,3 +936,11 @@ def test_snowflake_syntax_through_word_scan(tmp_path) -> None:
     # Вью не должна получить ложное ребро к самой себе через QUALIFY/итог.
     self_edges = [e for e in graph.edges if e.source_object_key == e.destination_object_key]
     assert not self_edges
+
+
+def test_get_ddl_asks_for_fully_qualified_names() -> None:
+    """GET_DDL's third argument must be TRUE (live finding 2026-12-09)."""
+    adapter, cur = _wire_adapter()
+    adapter._get_ddl("PROCEDURE", "DB.S.P(NUMBER)")
+    cur.execute.assert_called_once_with(sf_q.GET_DDL_SQL, {"kind": "PROCEDURE", "fq": "DB.S.P(NUMBER)"})
+    assert "GET_DDL(%(kind)s, %(fq)s, TRUE)" in sf_q.GET_DDL_SQL
