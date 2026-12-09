@@ -49,7 +49,10 @@ GET_COLUMNS = """
 
 #: Per-object DDL. ``kind`` must be one of GET_DDL_KINDS (adapter-validated);
 #: ``fq`` = "DB.SCHEMA.NAME" (["(TYPE, ...)"] for routines) — adapter-built.
-GET_DDL_SQL = "SELECT GET_DDL(%(kind)s, %(fq)s)"
+#: The third argument makes the returned DDL fully qualified: without it
+#: Snowflake renders the bare object name (live finding 2026-12-09:
+#: ``CREATE OR REPLACE PROCEDURE "SP_FA_BUILD"(...)`` without the schema).
+GET_DDL_SQL = "SELECT GET_DDL(%(kind)s, %(fq)s, TRUE)"
 
 #: Whitelist for GET_DDL's first argument (adapter interpolates nothing else).
 GET_DDL_KINDS = (

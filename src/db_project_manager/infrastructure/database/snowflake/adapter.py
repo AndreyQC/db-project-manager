@@ -432,7 +432,12 @@ class SnowflakeAdapter(DatabaseAdapter):
             cur.close()
 
     def _get_ddl(self, kind: str, fq: str) -> str:
-        """Object DDL via GET_DDL; kind is whitelist-validated (queries.py)."""
+        """Object DDL via GET_DDL; kind is whitelist-validated (queries.py).
+
+        ``GET_DDL(..., TRUE)`` asks for fully qualified names — the default
+        renders the bare name, which would create the routine in whatever
+        schema happens to be current at deploy time (live finding 2026-12-09).
+        """
         if kind not in q.GET_DDL_KINDS:
             raise DatabaseError(f"Недопустимый GET_DDL kind: {kind!r}")
         rows = self._exec(q.GET_DDL_SQL, {"kind": kind, "fq": fq})
