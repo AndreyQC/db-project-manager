@@ -161,8 +161,13 @@ class DeployValidateService:
 
         Raises:
             DeployPermissionError: user lacks CREATEDB.
-            DeployError: early-DDL failure or (without continue_on_error) any failure.
+            DeployError: early-DDL failure or (without continue_on_error) any failure,
+                or a read_only target connection.
         """
+        # Task 20261209_001: validation deploy creates a temp database — a
+        # read-only connection is refused before anything is read or sent.
+        if refusal := conn_cfg.read_only_refusal("deploy validate"):
+            raise DeployError(refusal)
         codebase_dir = Path(codebase_dir)
         # One resolved values set for the whole run: graph build (with its
         # aggregated fail-fast on unresolved placeholders) and file reads below.

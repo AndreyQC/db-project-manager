@@ -223,6 +223,10 @@ class MCPQueryService:
         ``confirm_destructive=True`` from the caller.
         """
         settings = conn.cfg.mcp_settings
+        # Task 20261209_001: a read-only connection refuses writes regardless
+        # of the mcp.allow_writes flag.
+        if refusal := conn.cfg.read_only_refusal("MCP run_script"):
+            raise MCPPermissionError(refusal)
         verdict = classify_script(script, dialect=dialect_for(conn.cfg.type))
         if not settings.allow_writes:
             raise MCPPermissionError(

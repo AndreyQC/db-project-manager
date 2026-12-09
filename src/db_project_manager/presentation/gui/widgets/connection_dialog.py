@@ -225,6 +225,15 @@ class ConnectionDialog(QDialog):
             "Включайте ТОЛЬКО для дев/тест-подключений!"
         )
 
+        # Task 20261209_001: read-only connection. Top-level field (like
+        # allow_drop_schemas): tool policy, not a driver option.
+        self.read_only_check = QCheckBox("Только чтение (запретить пишущие действия)")
+        self.read_only_check.setToolTip(
+            "Подключение только для чтения: deploy validate/apply/reset, "
+            "init-service-schema и MCP run_script отказывают до подключения.\n"
+            "Reverse-engineer, graph и deploy plan работают как обычно."
+        )
+
         # Add rows to form
         form.addRow("Название:", self.name_edit)
         form.addRow("Тип подключения:", self.connection_type_combo)
@@ -240,6 +249,7 @@ class ConnectionDialog(QDialog):
         form.addRow(self.sf_group_label, self.sf_group)
         form.addRow("Ключ шифрования (env):", self.crypto_env_combo)
         form.addRow(self.allow_drop_schemas_check)
+        form.addRow(self.read_only_check)
 
         form.addRow(QLabel())  # Spacer
         form.addRow("SSH туннель:", self.ssh_group)
@@ -407,6 +417,7 @@ class ConnectionDialog(QDialog):
         self.username_edit.setText(cfg.username)
         self.password_edit.setText(cfg.password)
         self.allow_drop_schemas_check.setChecked(cfg.allow_drop_schemas)
+        self.read_only_check.setChecked(cfg.read_only)
 
         # Options the dialog does not edit are carried over on re-save instead
         # of being dropped (20261208_001).
@@ -479,6 +490,7 @@ class ConnectionDialog(QDialog):
             connection_type=conn_type,
             ssh_tunnel=ssh_tunnel,
             allow_drop_schemas=self.allow_drop_schemas_check.isChecked(),
+            read_only=self.read_only_check.isChecked(),
         )
 
     def _load_snowflake_fields(self, options: dict[str, Any]) -> None:
