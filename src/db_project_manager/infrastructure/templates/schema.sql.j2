@@ -3,5 +3,5 @@
 CREATE SCHEMA {{ _qi(name) }};
 
 {% if comment %}
-COMMENT ON SCHEMA {{ _qi(name) }} IS '{{ comment }}';
+COMMENT ON SCHEMA {{ _qi(name) }} IS {{ _qs(comment) }};
 {% endif %}

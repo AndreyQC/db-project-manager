@@ -11,5 +11,5 @@ CREATE SEQUENCE {{ _qi(schema) }}.{{ _qi(name) }}
     {% endif %};
 {% if comment %}
 -- Комментарий к последовательности
-COMMENT ON TABLE {{ _qi(schema) }}.{{ _qi(name) }} IS '{{ comment }}';
+COMMENT ON TABLE {{ _qi(schema) }}.{{ _qi(name) }} IS {{ _qs(comment) }};
 {% endif %}

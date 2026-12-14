@@ -11,5 +11,5 @@ CREATE OR REPLACE TRIGGER {{ _qi(name) }}
 EXECUTE FUNCTION {{ _qi(function_name) }}({{ function_args|join(', ') }});
 
 {% if comment %}
-COMMENT ON TRIGGER {{ _qi(name) }} ON {{ _qi(table_name) }} IS '{{ comment }}';
+COMMENT ON TRIGGER {{ _qi(name) }} ON {{ _qi(table_name) }} IS {{ _qs(comment) }};
 {% endif %}

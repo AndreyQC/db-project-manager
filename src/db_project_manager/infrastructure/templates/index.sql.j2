@@ -3,5 +3,5 @@
 
 {% if comment %}
 -- Комментарий к индексу
-COMMENT ON INDEX {{ _qi(schema) }}.{{ _qi(name) }} IS '{{ comment }}';
+COMMENT ON INDEX {{ _qi(schema) }}.{{ _qi(name) }} IS {{ _qs(comment) }};
 {% endif %}

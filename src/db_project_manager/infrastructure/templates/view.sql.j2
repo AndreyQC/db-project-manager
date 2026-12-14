@@ -4,12 +4,12 @@ AS{{ definition }}
 
 {% if comment %}
 -- Комментарий к представлению {{ _qi(schema) }}.{{ _qi(name) }}
-COMMENT ON VIEW {{ _qi(schema) }}.{{ _qi(name) }} IS '{{ comment }}';
+COMMENT ON VIEW {{ _qi(schema) }}.{{ _qi(name) }} IS {{ _qs(comment) }};
 {% endif %}
 {% for col in columns if col.comment %}
     {% if loop.first %}
 
 -- Комментарии к колонкам
     {% endif %}
-COMMENT ON COLUMN {{ _qi(schema) }}.{{ _qi(name) }}.{{ _qi(col.name) }} IS '{{ col.comment }}';
+COMMENT ON COLUMN {{ _qi(schema) }}.{{ _qi(name) }}.{{ _qi(col.name) }} IS {{ _qs(col.comment) }};
 {% endfor %}
