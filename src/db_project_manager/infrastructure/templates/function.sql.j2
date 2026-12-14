@@ -2,5 +2,5 @@
 {{ definition }};{% if comment %}
 
 
-COMMENT ON FUNCTION {{ _qi(schema) }}.{{ _qi(name) }}({{ argument_types }}) IS '{{ comment }}';
+COMMENT ON FUNCTION {{ _qi(schema) }}.{{ _qi(name) }}({{ argument_types }}) IS {{ _qs(comment) }};
 {% endif %}

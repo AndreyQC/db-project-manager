@@ -7,10 +7,10 @@ CREATE TABLE {{ _qi(schema) }}.{{ _qi(name) }} (
     CONSTRAINT {{ _qi(c.name) }} {{ c.definition }}{{ _constraint_comma(loop) }}{{ _comment_mod(c) }}
 {% endfor %}){{ gp_tail }};
 {% if comment %}
-COMMENT ON TABLE {{ _qi(schema) }}.{{ _qi(name) }} IS '{{ comment }}';
+COMMENT ON TABLE {{ _qi(schema) }}.{{ _qi(name) }} IS {{ _qs(comment) }};
 {% endif %}
 {% for col in columns if col.comment %}
-COMMENT ON COLUMN {{ _qi(schema) }}.{{ _qi(name) }}.{{ _qi(col.name) }} IS '{{ col.comment }}';
+COMMENT ON COLUMN {{ _qi(schema) }}.{{ _qi(name) }}.{{ _qi(col.name) }} IS {{ _qs(col.comment) }};
 {% endfor %}
 {% if foreign_keys %}
 

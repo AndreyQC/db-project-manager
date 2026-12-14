@@ -5,5 +5,5 @@ CREATE EXTENSION IF NOT EXISTS {{ _qi(name) }}
 {% if cascade %}CASCADE{% endif %};
 
 {% if comment %}
-COMMENT ON EXTENSION {{ _qi(name) }} IS '{{ comment }}';
+COMMENT ON EXTENSION {{ _qi(name) }} IS {{ _qs(comment) }};
 {% endif %}

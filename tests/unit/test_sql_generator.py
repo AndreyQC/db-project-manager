@@ -163,6 +163,102 @@ def test_view_script(structure, tmp_path) -> None:
     assert 'COMMENT ON VIEW "bookings"."flights_v" IS \'Представление рейсов\'' in text
 
 
+def test_function_comment_with_quotes_is_escaped(tmp_path) -> None:
+    """Regression (609): COMMENT ON FUNCTION must double single quotes.
+
+    Комментарий функции канона содержит ``('YYYY-MM-DD'|'YYYYMMDD')``. Без
+    экранирования репетиция deploy падала: ``syntax error at or near "YYYY"``.
+    """
+    comment = "p_data: {date ('YYYY-MM-DD'|'YYYYMMDD')}"
+    structure = {
+        "schemas": [
+            {
+                "name": "asisay_proxy",
+                "comment": None,
+                "sequences": [],
+                "tables": [],
+                "views": [],
+                "materialized_views": [],
+                "functions": [
+                    {
+                        "schema": "asisay_proxy",
+                        "name": "qry_chat_day",
+                        "argument_types": "jsonb, jsonb",
+                        "definition": (
+                            "CREATE OR REPLACE FUNCTION asisay_proxy.qry_chat_day("
+                            "p_params jsonb, p_data jsonb) RETURNS jsonb "
+                            "LANGUAGE sql AS $$ SELECT '{}'::jsonb $$"
+                        ),
+                        "comment": comment,
+                    }
+                ],
+                "procedures": [],
+                "enums": [],
+                "indexes": [],
+            }
+        ],
+        "extensions": [],
+        "database": {},
+    }
+
+    out = SQLGenerator().generate_scripts(structure, tmp_path / "out")
+    text = next((out / "asisay_proxy" / "functions").glob("*.sql")).read_text(encoding="utf-8")
+
+    assert (
+        "COMMENT ON FUNCTION \"asisay_proxy\".\"qry_chat_day\"(jsonb, jsonb) "
+        "IS 'p_data: {date (''YYYY-MM-DD''|''YYYYMMDD'')}';"
+    ) in text
+
+
+def test_table_and_column_comments_with_quotes_are_escaped(tmp_path) -> None:
+    structure = {
+        "schemas": [
+            {
+                "name": "app",
+                "comment": "схема 'в кавычках'",
+                "sequences": [],
+                "tables": [
+                    {
+                        "schema": "app",
+                        "name": "t",
+                        "comment": "таблица 'с кавычкой'",
+                        "columns": [
+                            {
+                                "name": "c",
+                                "type": "text",
+                                "nullable": True,
+                                "default": None,
+                                "comment": "колонка 'c'",
+                                "is_identity": False,
+                                "numeric_precision": None,
+                                "numeric_scale": None,
+                                "character_maximum_length": None,
+                            }
+                        ],
+                        "constraints": [],
+                    }
+                ],
+                "views": [],
+                "materialized_views": [],
+                "functions": [],
+                "procedures": [],
+                "enums": [],
+                "indexes": [],
+            }
+        ],
+        "extensions": [],
+        "database": {},
+    }
+
+    out = SQLGenerator().generate_scripts(structure, tmp_path / "out")
+    schema_text = (out / "app" / "schema app.sql").read_text(encoding="utf-8")
+    table_text = (out / "app" / "tables" / "table t.sql").read_text(encoding="utf-8")
+
+    assert "IS 'схема ''в кавычках'''" in schema_text
+    assert "IS 'таблица ''с кавычкой'''" in table_text
+    assert "IS 'колонка ''c'''" in table_text
+
+
 def test_empty_structure_produces_no_files(tmp_path) -> None:
     gen = SQLGenerator()
     out = gen.generate_scripts({"schemas": []}, tmp_path / "out")
