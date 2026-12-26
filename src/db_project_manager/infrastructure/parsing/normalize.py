@@ -23,6 +23,17 @@ def get_normalized_file_content(file_content: str) -> str:
       3. Drop noise tokens: ``if not exists``, ``or replace``, ``external``.
       4. Collapse repeated spaces.
     """
+    # Collapse whitespace around a dot between quoted identifiers so
+    # ``"schema" . "object"`` stays the single qualified token ``schema.object``.
+    file_content = re.sub(r'"\s*\.\s*"', '"."', file_content)
+    # A double quote between two word characters separates tokens
+    # (``from"CIS"`` -> ``from CIS``); other quotes are pure identifier
+    # quoting and are dropped, keeping ``"schema"."object"`` glued as one token.
+    # This avoids merging a prose comment's sentence-ending period with the
+    # next SQL keyword (the old global dot-space collapse did).
+    file_content = re.sub(r'(?<=\w)"(?=\w)', " ", file_content)
+    file_content = file_content.replace('"', "")
+
     normalized = (
         file_content.replace("\t", " ")
         .replace("(", " ")
@@ -33,7 +44,6 @@ def get_normalized_file_content(file_content: str) -> str:
         .replace(",", " ")
         .replace("\n", " ")
         .replace("'", " ")
-        .replace('"', "")
         .lower()
     )
     normalized = (

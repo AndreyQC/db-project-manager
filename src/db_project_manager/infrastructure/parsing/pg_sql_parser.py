@@ -318,21 +318,42 @@ class PgSqlParser(ObjectGraphParser):
     def _build_names_index(self, graph: DependencyGraph) -> dict[str, str]:
         """Map every known object identifier -> object_key.
 
-        We index by bare name and full_name; the scanner looks up tokens.
+        We index by bare name, ``schema.name`` and ``catalog.schema.name``
+        (three-part Snowflake references); the scanner looks up tokens.
         Keys are lowercased: the normalized word stream arrives lowercase and
         unquoted identifiers are case-insensitive in SQL (Snowflake stores
         them uppercase — Phase 21) — matching must not depend on case.
+        Empty parts are skipped so no dangling-dot keys are produced.
         First-wins on collisions (overloads share a bare name) — the overload
         index below carries the extra data needed to disambiguate call sites.
         """
         index: dict[str, str] = {}
         for key, vertex in graph.vertices.items():
-            if vertex.object_name:
-                index.setdefault(vertex.object_name.lower(), key)
-            if vertex.object_schema and vertex.object_name:
-                full = f"{vertex.object_schema}.{vertex.object_name}"
-                index.setdefault(full.lower(), key)
+            for token in self._qualified_name_variants(
+                vertex.object_catalog, vertex.object_schema, vertex.object_name
+            ):
+                index.setdefault(token, key)
         return index
+
+    @staticmethod
+    def _qualified_name_variants(
+        catalog: str | None,
+        schema: str | None,
+        name: str | None,
+    ) -> tuple[str, ...]:
+        """Return lowercased lookup tokens for an object identity.
+
+        Always includes the bare name; adds ``schema.name`` and
+        ``catalog.schema.name`` only when their parts are non-empty.
+        """
+        if not name:
+            return ()
+        variants = [name.lower()]
+        if schema:
+            variants.append(f"{schema}.{name}".lower())
+            if catalog:
+                variants.append(f"{catalog}.{schema}.{name}".lower())
+        return tuple(variants)
 
     @staticmethod
     def _build_overload_index(
@@ -349,8 +370,9 @@ class PgSqlParser(ObjectGraphParser):
         empty (no autodoc data, or a no-arg function) yields an empty tuple —
         such overloads can still be matched against a zero-arg call.
 
-        Keys are both the bare name and the ``schema.name`` form, matching
-        ``_build_names_index``, so a call can be looked up however it appears.
+        Keys are both the bare name and the ``schema.name`` /
+        ``catalog.schema.name`` forms, matching ``_build_names_index``, so a
+        call can be looked up however it appears (all lowercased).
         """
         # Group routine vertices by bare name (lowercased — see
         # _build_names_index) to detect overload groups.
@@ -370,10 +392,13 @@ class PgSqlParser(ObjectGraphParser):
                 types_tuple = tuple(t for t in canon.split(",") if t)
                 entries.append((vertex.object_key, types_tuple))
             overload_index[name] = entries
-            # Also index the schema-qualified form for each distinct schema.
-            schemas = {vertex.object_schema for vertex in vertices if vertex.object_schema}
-            for schema in schemas:
-                overload_index[f"{schema}.{name}"] = entries
+            # Also index the qualified forms (schema.name and
+            # catalog.schema.name) for each distinct identity.
+            for vertex in vertices:
+                for qualified in PgSqlParser._qualified_name_variants(
+                    vertex.object_catalog, vertex.object_schema, vertex.object_name
+                ):
+                    overload_index[qualified] = entries
         return overload_index
 
     def _scan_edges(

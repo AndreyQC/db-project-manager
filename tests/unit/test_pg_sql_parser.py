@@ -430,3 +430,192 @@ def test_unique_index_depends_on_table_edge(graph) -> None:
     assert len(edges) == 1
     assert edges[0].destination_object_key == TICKETS
     assert edges[0].relation == Relation.DEPENDS_ON
+
+
+# --- 20261226: Snowflake three-part lineage refs + quoted FROM/JOIN --------
+
+
+def _write_sf_object(
+    root: Path,
+    schema: str,
+    object_type: str,
+    name: str,
+    body: str,
+    catalog: str = "DEV_CIS",
+) -> None:
+    """Write a minimal Snowflake RE-style file with an autodoc header."""
+    folder = root / schema / f"{object_type}s"
+    folder.mkdir(parents=True, exist_ok=True)
+    object_key = f"sf_database/{catalog}/schema/{schema}/type/{object_type}/name/{name}"
+    header = (
+        "/*====================================================================================\n"
+        "[<[autodoc-yaml]]\n"
+        "object:\n"
+        f"  object_catalog: {catalog}\n"
+        f"  object_schema: {schema}\n"
+        f"  object_type: {object_type}\n"
+        f"  object_name: {name}\n"
+        f"  object_key: {object_key}\n"
+        "project:\n"
+        "  build: true\n"
+        "[[autodoc-yaml]>]\n"
+        "=====================================================================================*/\n\n"
+    )
+    (folder / f"{object_type} {name}.sql").write_text(header + body, encoding="utf-8")
+
+
+def _sf_key(schema: str, object_type: str, name: str) -> str:
+    return f"sf_database/DEV_CIS/schema/{schema}/type/{object_type}/name/{name}"
+
+
+def test_snowflake_three_part_from_creates_provide_data_edge(tmp_path: Path) -> None:
+    """Snowflake RE writes ``FROM DEV_CIS.CIS_DMT_EMI.LU_EMI_SHOP`` — the
+    catalog.schema.object token must resolve to the target table vertex."""
+    _write_sf_object(
+        tmp_path,
+        "CIS_DMT_EMI",
+        "table",
+        "LU_EMI_SHOP",
+        'CREATE TABLE "CIS_DMT_EMI"."LU_EMI_SHOP" ("SHOP_ID" NUMBER(38, 0));\n',
+    )
+    _write_sf_object(
+        tmp_path,
+        "CIS_DMT_EMI",
+        "view",
+        "V_LU_EMI_SHOP",
+        'CREATE OR REPLACE VIEW "CIS_DMT_EMI"."V_LU_EMI_SHOP" AS\n'
+        "SELECT SHOP_ID FROM DEV_CIS.CIS_DMT_EMI.LU_EMI_SHOP;\n",
+    )
+
+    graph = PgSqlParser().parse_directory(tmp_path)
+
+    src = _sf_key("CIS_DMT_EMI", "view", "V_LU_EMI_SHOP")
+    dst = _sf_key("CIS_DMT_EMI", "table", "LU_EMI_SHOP")
+    edges = [e for e in graph.edges if e.source_object_key == src and e.destination_object_key == dst]
+    assert len(edges) == 1
+    assert edges[0].relation == Relation.PROVIDE_DATA_TO
+    assert edges[0].action == "select"
+
+
+def test_snowflake_multiple_three_part_refs_in_one_view(tmp_path: Path) -> None:
+    """A view referencing several catalog.schema.object tables gets one edge
+    per distinct target (all six targets resolved, no collapse to one)."""
+    targets = [
+        "TR_EMI_VISIT",
+        "TR_EMI_EXISTENCE_AFTER",
+        "TR_EMI_EXISTENCE_AFTER_SCENE",
+        "TR_EMI_EXISTENCE_AFTER_SCENE_SKU",
+        "TR_EMI_EXISTENCE_BEFORE",
+        "TR_EMI_EXISTENCE_BEFORE_SKU",
+    ]
+    for name in targets:
+        _write_sf_object(
+            tmp_path,
+            "CIS_DMT_EMI",
+            "table",
+            name,
+            f'CREATE TABLE "CIS_DMT_EMI"."{name}" ("ID" NUMBER(38, 0));\n',
+        )
+    joins = (
+        "LEFT OUTER JOIN DEV_CIS.CIS_DMT_EMI.TR_EMI_EXISTENCE_AFTER a ON v.ID = a.ID\n"
+        "LEFT OUTER JOIN DEV_CIS.CIS_DMT_EMI.TR_EMI_EXISTENCE_AFTER_SCENE b ON a.ID = b.ID\n"
+        "LEFT OUTER JOIN DEV_CIS.CIS_DMT_EMI.TR_EMI_EXISTENCE_AFTER_SCENE_SKU c ON b.ID = c.ID\n"
+        "JOIN DEV_CIS.CIS_DMT_EMI.TR_EMI_EXISTENCE_BEFORE d ON d.ID = v.ID\n"
+        "JOIN DEV_CIS.CIS_DMT_EMI.TR_EMI_EXISTENCE_BEFORE_SKU e ON e.ID = d.ID\n"
+    )
+    _write_sf_object(
+        tmp_path,
+        "CIS_DMT_EMI",
+        "view",
+        "V_TR_EMI_VISIT_AFTER",
+        'CREATE OR REPLACE VIEW "CIS_DMT_EMI"."V_TR_EMI_VISIT_AFTER" AS\n'
+        "SELECT v.ID FROM DEV_CIS.CIS_DMT_EMI.TR_EMI_VISIT v\n" + joins + ";\n",
+    )
+
+    graph = PgSqlParser().parse_directory(tmp_path)
+
+    src = _sf_key("CIS_DMT_EMI", "view", "V_TR_EMI_VISIT_AFTER")
+    dests = {
+        e.destination_object_key
+        for e in graph.edges
+        if e.source_object_key == src and e.relation == Relation.PROVIDE_DATA_TO
+    }
+    assert dests == {_sf_key("CIS_DMT_EMI", "table", name) for name in targets}
+
+
+def test_snowflake_quoted_from_without_space_keeps_token_boundary(tmp_path: Path) -> None:
+    """``from"CIS_DMT_PER"."LU_TIM..."`` must stay tokenized as ``from`` +
+    qualified name (regression: quote removal glued them into ``fromcis...``)."""
+    _write_sf_object(
+        tmp_path,
+        "CIS_DMT_PER",
+        "table",
+        "LU_TIM_SAD_MAT_AVAILABILITY",
+        'CREATE TABLE "CIS_DMT_PER"."LU_TIM_SAD_MAT_AVAILABILITY" ("ID" NUMBER(38, 0));\n',
+    )
+    _write_sf_object(
+        tmp_path,
+        "CIS_DSP_PER",
+        "view",
+        "V_OPSBI_DM_MA_DATE",
+        'CREATE OR REPLACE VIEW "CIS_DSP_PER"."V_OPSBI_DM_MA_DATE" AS\n'
+        "select ma.ID from\"CIS_DMT_PER\".\"LU_TIM_SAD_MAT_AVAILABILITY\" as ma;\n",
+    )
+
+    graph = PgSqlParser().parse_directory(tmp_path)
+
+    src = _sf_key("CIS_DSP_PER", "view", "V_OPSBI_DM_MA_DATE")
+    dst = _sf_key("CIS_DMT_PER", "table", "LU_TIM_SAD_MAT_AVAILABILITY")
+    edges = [e for e in graph.edges if e.source_object_key == src and e.destination_object_key == dst]
+    assert len(edges) == 1
+    assert edges[0].relation == Relation.PROVIDE_DATA_TO
+    assert edges[0].action == "select"
+
+
+def test_snowflake_quoted_join_without_space_creates_edge(tmp_path: Path) -> None:
+    """``JOIN"CIS_DMT_PER"."OBJ"`` must keep the JOIN keyword boundary too."""
+    _write_sf_object(
+        tmp_path,
+        "CIS_DMT_PER",
+        "table",
+        "A",
+        'CREATE TABLE "CIS_DMT_PER"."A" ("ID" NUMBER(38, 0));\n',
+    )
+    _write_sf_object(
+        tmp_path,
+        "CIS_DMT_PER",
+        "table",
+        "B",
+        'CREATE TABLE "CIS_DMT_PER"."B" ("ID" NUMBER(38, 0));\n',
+    )
+    _write_sf_object(
+        tmp_path,
+        "CIS_DMT_PER",
+        "view",
+        "V_JOIN_QUOTED",
+        'CREATE OR REPLACE VIEW "CIS_DMT_PER"."V_JOIN_QUOTED" AS\n'
+        'select a.ID from"CIS_DMT_PER"."A" a\n'
+        'JOIN"CIS_DMT_PER"."B" b ON a.ID = b.ID;\n',
+    )
+
+    graph = PgSqlParser().parse_directory(tmp_path)
+
+    src = _sf_key("CIS_DMT_PER", "view", "V_JOIN_QUOTED")
+    dests = {
+        e.destination_object_key
+        for e in graph.edges
+        if e.source_object_key == src and e.relation == Relation.PROVIDE_DATA_TO
+    }
+    assert dests == {
+        _sf_key("CIS_DMT_PER", "table", "A"),
+        _sf_key("CIS_DMT_PER", "table", "B"),
+    }
+
+
+def test_normalized_content_keeps_quoted_identifier_qualified() -> None:
+    """Quotes become token separators, but spaces around dots collapse so a
+    quoted qualified name stays a single lookup token."""
+    out = get_normalized_file_content('from"CIS_DMT_PER"."LU_TIM_SAD_MAT_AVAILABILITY" as ma')
+    assert "from cis_dmt_per.lu_tim_sad_mat_availability as ma" in out
+    out_join = get_normalized_file_content('JOIN"CIS_DMT_PER"."B" b ON x = b.id')
+    assert "join cis_dmt_per.b b on x = b.id" in out_join
